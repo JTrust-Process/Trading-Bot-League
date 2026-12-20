@@ -472,7 +472,8 @@ def run_cycle() -> str:
         if plan.regime == "unknown":
             # We don't trade when we can't classify the market.
             print("[etf] regime=unknown; no rebalance")
-            return "warning" if final_status != "failed" else final_status
+            final_status = "warning" if final_status != "failed" else final_status
+            return final_status
 
         # Mark open positions to market before deciding whether to rebalance.
         # Runs on EVERY cycle, including the no-op ones — which is the point.
