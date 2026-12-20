@@ -242,7 +242,10 @@ def end_run(
         # Still emit a final heartbeat in the no-run-id case so the dashboard
         # at least sees a fresh timestamp even if we never opened a run.
         if cfg is not None:
-            heartbeat(health="healthy" if status == "success" else "degraded")
+            if status not in ("running", "success", "warning", "failed", "timeout"):
+                status = "warning"
+            heartbeat(health="healthy" if status == "success" else "degraded",
+                      last_run_status=status)
         return
     if status not in ("running", "success", "warning", "failed", "timeout"):
         _print(f"end_run: invalid status={status!r}; coercing to 'warning'")

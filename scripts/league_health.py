@@ -226,6 +226,22 @@ def derive(view: BotView) -> Verdict:
 
     degraded_min, down_min = _thresholds_for(view.bot_id)
 
+    if age_min < -1 and last_status not in RUN_STATUS_DOWN:
+        return Verdict("degraded", "Clock skew", ["Heartbeat is ahead of the observer clock."])
+    if view.bot_id in ("etf_rotation_v1", "stock_momentum_v1") and last_status == "success":
+        # UTC cron, including the final slot. Do not hide a missed closing run.
+        from datetime import timedelta
+        now = datetime.fromtimestamp(time.time(), timezone.utc)
+        minute = 33 if view.bot_id == "etf_rotation_v1" else 17
+        opening = now.replace(hour=14, minute=minute, second=0, microsecond=0)
+        closing = opening.replace(hour=20)
+        if now.weekday() >= 5 or now < opening + timedelta(minutes=20) or now > closing:
+            previous = closing if now >= closing else closing - timedelta(days=1)
+            while previous.weekday() >= 5:
+                previous -= timedelta(days=1)
+            if last_hb_ts >= previous.timestamp() and age_min > degraded_min:
+                return Verdict("idle", "Outside scheduled hours", ["Heartbeat observed since the closing slot. Completion unverified."])
+
     if age_min > down_min:
         return Verdict("down", "Stale",
                        [f"Last heartbeat {int(age_min)}m ago "
