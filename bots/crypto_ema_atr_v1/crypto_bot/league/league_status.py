@@ -189,7 +189,13 @@ def end_run(
     rid = run_id if run_id is not None else _current_run_id
     if cfg is None or rid is None:
         if cfg is not None:
-            heartbeat(health="healthy" if status == "success" else "degraded")
+            # Carry the outcome even without a run row: League health reads
+            # last_run_status, so omitting it let a failed run whose
+            # start_run write failed keep the previous run's "success".
+            if status not in ("running", "success", "warning", "failed", "timeout"):
+                status = "warning"
+            heartbeat(health="healthy" if status == "success" else "degraded",
+                      last_run_status=status)
         return
     if status not in ("running", "success", "warning", "failed", "timeout"):
         status = "warning"
