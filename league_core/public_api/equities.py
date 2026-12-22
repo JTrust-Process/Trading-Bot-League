@@ -23,7 +23,7 @@ already proven against production. Specifically:
     "orderType": "MARKET",
     "expiration": {"timeInForce": "DAY"},
     "amount":    "250.00"      (BUY only — dollar notional, 2 decimals)
-    "quantity":  "0.12345678"  (SELL only — shares, 8 decimals)
+    "quantity":  "0.12345"     (SELL only — shares, at most 5 decimals, rounded down)
   }
 
 Pre-trade safety (added 2026-07-24)
@@ -202,6 +202,35 @@ def deterministic_order_id(account_id: str, side: str, symbol: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, seed))
 
 
+
+# ── Quantity precision ─────────────────────────────────────────────────────
+#
+# FIXED 2026-12-22. SELL quantities were sent with 8 decimals. Public's
+# order API rejected them with HTTP 400 (observed 2026-12-22 20:17Z on the
+# live stock bot: it accepts at most 5 decimals for an equity quantity), so
+# every quantity-based SELL, including stop-loss and kill-switch exits,
+# failed. Quantities are now rounded DOWN to 5 decimals, so an order never
+# asks to sell more than the position holds; the remainder (< 0.00001
+# share) stays at the broker.
+EQUITY_QTY_DECIMALS = 5
+
+
+def format_equity_quantity(quantity: Any) -> Optional[str]:
+    """Return `quantity` rounded DOWN to EQUITY_QTY_DECIMALS as a string,
+    or None when it is not a positive number at that precision."""
+    from decimal import Decimal, InvalidOperation, ROUND_DOWN
+    try:
+        q = Decimal(str(float(quantity)))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if not q.is_finite():
+        return None
+    q = q.quantize(Decimal(1).scaleb(-EQUITY_QTY_DECIMALS), rounding=ROUND_DOWN)
+    if q <= 0:
+        return None
+    return f"{q:.{EQUITY_QTY_DECIMALS}f}"
+
+
 def _build_payload(
     order_id: str,
     side: str,
@@ -221,7 +250,7 @@ def _build_payload(
     if amount_usd is not None:
         body["amount"] = f"{round(float(amount_usd), 2):.2f}"
     if quantity is not None:
-        body["quantity"] = f"{float(quantity):.8f}"
+        body["quantity"] = format_equity_quantity(quantity)
     return body
 
 
@@ -447,7 +476,7 @@ def preflight_single_leg(
     if amount_usd is not None:
         payload["amount"] = f"{round(float(amount_usd), 2):.2f}"
     if quantity is not None:
-        payload["quantity"] = f"{float(quantity):.8f}"
+        payload["quantity"] = format_equity_quantity(quantity)
 
     url = PREFLIGHT_URL_TMPL.format(account_id=account_id)
     for attempt in (1, 2):
@@ -608,6 +637,8 @@ def place_market_sell(
         return _fail(None, "quantity_invalid")
     if qty <= 0:
         return _fail(None, "quantity_non_positive")
+    if format_equity_quantity(qty) is None:
+        return _fail(None, "quantity_below_precision")
 
     account_id = auth.get_account_id()
     if not account_id:

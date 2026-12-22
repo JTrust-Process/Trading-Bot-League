@@ -60,6 +60,27 @@ class PreTradeBlocked(Exception):
     """
 
 NY_TZ = ZoneInfo("America/New_York")
+
+# Public rejects equity quantities with more than 5 decimals (HTTP 400,
+# observed 2026-12-22 20:17Z on live sells). Round DOWN so an
+# exit never asks for more shares than are held. Fixed 2026-12-22.
+EQUITY_QTY_DECIMALS = 5
+
+
+def format_equity_quantity(quantity: float) -> Optional[str]:
+    """`quantity` rounded DOWN to 5 decimals as a string; None if that is not > 0."""
+    from decimal import Decimal, InvalidOperation, ROUND_DOWN
+    try:
+        q = Decimal(str(float(quantity)))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if not q.is_finite():
+        return None
+    q = q.quantize(Decimal(1).scaleb(-EQUITY_QTY_DECIMALS), rounding=ROUND_DOWN)
+    if q <= 0:
+        return None
+    return f"{q:.{EQUITY_QTY_DECIMALS}f}"
+
 STATE_FILE = "state.json"
 STOP_FILE = "STOP.txt"
 
@@ -1144,7 +1165,7 @@ class PublicClient:
         if amount_usd is not None:
             payload["amount"] = f"{round(float(amount_usd), 2):.2f}"
         if quantity is not None:
-            payload["quantity"] = f"{float(quantity):.8f}"
+            payload["quantity"] = format_equity_quantity(quantity)
 
         try:
             resp = requests.post(
@@ -1394,6 +1415,9 @@ class PublicClient:
     def place_market_sell_quantity(self, symbol: str, quantity: float) -> Dict[str, Any]:
         if quantity <= 0:
             raise ValueError("quantity must be > 0")
+        qty_str = format_equity_quantity(quantity)
+        if qty_str is None:
+            raise ValueError(f"quantity {quantity!r} rounds to 0 at {EQUITY_QTY_DECIMALS} decimals")
         account_id = self.get_account_id()
         order_id = self.deterministic_order_id(account_id, "SELL", symbol)
         payload: Dict[str, Any] = {
@@ -1402,7 +1426,7 @@ class PublicClient:
             "orderSide": "SELL",
             "orderType": "MARKET",
             "expiration": {"timeInForce": "DAY"},
-            "quantity": f"{quantity:.8f}",
+            "quantity": qty_str,
         }
         if self.dry_run:
             return {"orderId": order_id, "response": {"dry_run": True, "payload": payload}}

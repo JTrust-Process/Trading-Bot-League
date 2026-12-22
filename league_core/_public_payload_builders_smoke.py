@@ -72,7 +72,7 @@ def test_parity_with_live() -> None:
     # Formatting quirks mirrored, not "fixed".
     check("equity amount is 2dp padded", dry_buy["amount"] == "25.00",
           f"got {dry_buy['amount']!r}")
-    check("equity quantity is 8dp padded", dry_sell["quantity"] == "1.50000000",
+    check("equity quantity is 5dp padded", dry_sell["quantity"] == "1.50000",
           f"got {dry_sell['quantity']!r}")
     check("equity uppercases symbol", dry_buy["instrument"]["symbol"] == "SPY")
 

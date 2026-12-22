@@ -37,7 +37,9 @@ diverging from the live shape would make any future comparison meaningless:
 
   2. Amount/quantity formatting differs.
      EQUITY: f"{round(x, 2):.2f}"  -> "10.00"   (fixed 2dp string)
-             f"{float(q):.8f}"     -> "1.50000000"
+             equities.format_equity_quantity(q) -> "1.50000"
+                                    (rounded DOWN to 5dp; Public rejects
+                                    more than 5 decimals, fixed 2026-12-22)
      CRYPTO: str(round(x, 2))      -> "10.0"    (Python repr, NOT padded)
              str(round(q, 8))      -> "0.00012345"
 
@@ -139,6 +141,20 @@ BLOCKED_FIELDS: dict[str, str] = {
 
 #: Fields these builders can emit on explicit request. None default on.
 MODELLED_FIELDS = frozenset({"useMargin", "openCloseIndicator"})
+
+
+def _format_equity_quantity(q: float) -> Optional[str]:
+    """Mirror of equities.format_equity_quantity without imports (this
+    module must stay pure): round DOWN to 5 decimals via the shortest repr,
+    None if the result is not > 0."""
+    s = repr(float(q))
+    if "e" in s or "E" in s:
+        s = f"{float(q):.20f}"
+    if "." not in s:
+        s += ".0"
+    whole, frac = s.split(".", 1)
+    out = f"{whole}.{(frac + '00000')[:5]}"
+    return out if float(out) > 0 else None
 
 
 class PayloadPolicyError(ValueError):
@@ -247,7 +263,11 @@ def build_equity_market_order_payload(
     if amount_usd is not None:
         body["amount"] = f"{round(_positive(amount_usd, 'amount_usd'), 2):.2f}"
     if quantity is not None:
-        body["quantity"] = f"{_positive(quantity, 'quantity'):.8f}"
+        q_str = _format_equity_quantity(_positive(quantity, 'quantity'))
+        if q_str is None:
+            raise PayloadPolicyError(
+                f"quantity {quantity!r} rounds to 0 at 5 decimals")
+        body["quantity"] = q_str
 
     if use_margin is not None:
         if use_margin is True:
