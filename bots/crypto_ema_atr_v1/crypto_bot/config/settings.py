@@ -14,7 +14,16 @@ TAKE_PROFIT_PCT     = 0.05   # only used as fallback when ATR unavailable
 PRICE_HISTORY_SIZE  = 80     # bumped from 50 — need 50 for regime filter + buffer
 EMA_FAST            = 9
 EMA_SLOW            = 21
-STATE_FILE          = "state.json"
+# FIXED 2026-12-22. Was the bare relative name "state.json". On Fly the
+# League scheduler runs this bot and stock_momentum_v1 in ONE process with
+# cwd /app, and the stock bot also writes a relative "state.json", so each
+# bot overwrote the other's file. This bot reads the local file FIRST, so it
+# loaded the stock bot's state and lost its price history and positions.
+# Anchor the file next to this bot (bots/crypto_ema_atr_v1/state.json).
+STATE_FILE          = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "state.json",
+)
 
 # ── Risk guardrails ───────────────────────────────────────────────────────────
 MAX_ORDER_AMOUNT_USD    = 25.0

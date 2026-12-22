@@ -81,7 +81,10 @@ def format_equity_quantity(quantity: float) -> Optional[str]:
         return None
     return f"{q:.{EQUITY_QTY_DECIMALS}f}"
 
-STATE_FILE = "state.json"
+# FIXED 2026-12-22. Was the bare relative name "state.json", shared with
+# crypto_ema_atr_v1 (same process, cwd /app on Fly), so the two bots
+# overwrote each other's file. Anchored next to this bot instead.
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 STOP_FILE = "STOP.txt"
 
 # Supabase client — initialized after load_dotenv() in main()
