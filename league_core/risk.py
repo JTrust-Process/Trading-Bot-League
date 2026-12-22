@@ -53,6 +53,7 @@ once equities.py lands):
 from __future__ import annotations
 
 import os
+from urllib.parse import quote
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -162,10 +163,14 @@ def _count_today_trades(cfg: dict[str, str], bot_id: str) -> Optional[int]:
     today_start = datetime.now(timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    iso = today_start.isoformat()
+    # FIXED 2026-12-22. isoformat() ends in "+00:00"; left unencoded in
+    # the query string, PostgREST decodes "+" as a space and answers 400
+    # (invalid timestamp), so this always returned None and preflight
+    # refused every OPEN order with trade_count_fetch_failed. Encode it.
+    iso = quote(today_start.isoformat(), safe="")
     url = (
         f"{cfg['url']}/rest/v1/bot_trades"
-        f"?bot_id=eq.{bot_id}&occurred_at=gte.{iso}&select=id"
+        f"?bot_id=eq.{quote(str(bot_id), safe='')}&occurred_at=gte.{iso}&select=id"
     )
     headers = {
         "apikey": cfg["key"],
