@@ -9,7 +9,10 @@
 # from the repo root, OR set `[build] dockerfile = "agent_runner/Dockerfile"`
 # in fly.toml and run `fly deploy` from the repo root.
 
-FROM python:3.11-slim
+# Pinned to the exact base of Fly release v61 (python:3.11.16-slim, Debian trixie,
+# built 2026-09-19); its layer diff_ids match v61's base layers. The floating
+# `python:3.11-slim` tag has moved to 3.11.18 since.
+FROM python:3.11.16-slim@sha256:e41613d42d4891e4930f79523f93f81bbc7632584ec65e36ab055f41a800b41e
 
 # Set a non-root user as good practice (Fly.io doesn't require it, but
 # minor defense-in-depth).
@@ -17,8 +20,9 @@ RUN useradd --create-home --shell /bin/bash app
 WORKDIR /app
 
 # Install Python deps first so they cache when only source changes.
-COPY agent_runner/requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt
+# constraints.txt pins every installed package to the versions v61 runs.
+COPY agent_runner/requirements.txt agent_runner/constraints.txt /tmp/
+RUN pip install --no-cache-dir -r /tmp/requirements.txt -c /tmp/constraints.txt
 
 # Copy the parts of the repo the service actually needs. We deliberately
 # do NOT copy dashboard/ or node_modules — only the Python source.
