@@ -189,26 +189,30 @@ def _bot_env_scope(bot_id: str):
 
 # ── Job wrappers ───────────────────────────────────────────────────────────
 
-def _run_bot(bot_id: str, module_path: str, attr: str = "run_cycle") -> None:
+def _run_bot(bot_id: str, module_path: str, attr: str = "run_cycle"):
     """Generic wrapper: set LEAGUE_BOT_ID, call run_cycle(), log result.
 
-    Exceptions are caught and logged so a single crashing bot doesn't
-    take down the scheduler. APScheduler also catches exceptions from
-    jobs via its EVENT_JOB_ERROR listener, but we want a tight inner
-    try/except so the bot's own monitor.end_run() gets a chance to mark
-    its bot_runs row as 'failed' before we lose the stack."""
+    Import within the bot scope and report failures to the scheduler."""
     log.info("→ job start: %s", bot_id)
-    fn = _safe_import(module_path, attr)
-    if fn is None:
-        log.error("× job aborted: could not import %s.%s", module_path, attr)
-        return
-    try:
-        with _bot_env_scope(bot_id):
-            result = fn()
-        log.info("✓ job done: %s status=%s", bot_id, result)
-    except Exception as e:  # noqa: BLE001
-        log.error("× job crashed: %s err=%r", bot_id, e)
-        traceback.print_exc()
+    with _bot_env_scope(bot_id):
+        fn = _safe_import(module_path, attr)
+        if fn is None:
+            raise RuntimeError(f"Bot import failed: {bot_id}")
+        # Exceptions propagate to APScheduler's existing error listener. Never retry here.
+        result = fn()
+    # Only these adapters have an explicit outcome contract.
+    if bot_id in ("stock_momentum_v1", "crypto_ema_atr_v1", "etf_rotation_v1"):
+        if not ((type(result) is int and result == 0) or result in ("success", "warning")):
+            raise RuntimeError(f"Unexpected or failed strategy outcome: {bot_id}")
+    elif result in ("failed", "timeout"):
+        # The research bots return their League run status string. Surface an
+        # explicit failure; any other value is not interpreted.
+        raise RuntimeError(f"Bot reported failure: {bot_id}")
+    if result == "warning":
+        log.warning("job warned: %s", bot_id)
+    else:
+        log.info("job returned: %s status=%s", bot_id, result)
+    return result
 
 
 def _run_league_health() -> None:
