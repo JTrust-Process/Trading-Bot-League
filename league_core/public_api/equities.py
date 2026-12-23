@@ -257,7 +257,13 @@ def _build_payload(
 
 def _fail(order_id: Optional[str], error: str, *,
           status_code: Optional[int] = None,
-          payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+          payload: Optional[dict[str, Any]] = None,
+          submission_unknown: bool = False) -> dict[str, Any]:
+    # submission_unknown (added 2026-12-23, re-check R1): the request may
+    # have reached Public even though we got no usable answer (network
+    # error or timeout after sending, 5xx, non-JSON 2xx). The order can
+    # exist and fill, so callers must look it up by order_id and must not
+    # treat it as "nothing happened".
     return {
         "ok":          False,
         "order_id":    order_id,
@@ -265,6 +271,7 @@ def _fail(order_id: Optional[str], error: str, *,
         "status_code": status_code,
         "payload":     payload,
         "response":    None,
+        "submission_unknown": bool(submission_unknown),
     }
 
 
@@ -315,7 +322,8 @@ def _post_order(payload: dict[str, Any]) -> dict[str, Any]:
             resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
         except requests.RequestException as e:
             _print(f"POST order network error: {e!r}")
-            return _fail(payload.get("orderId"), f"network_error: {e}", payload=payload)
+            return _fail(payload.get("orderId"), f"network_error: {e}", payload=payload,
+                         submission_unknown=True)
 
         if resp.status_code == 401 and attempt == 1:
             _print("401 from Public — refreshing token and retrying once")
@@ -328,13 +336,15 @@ def _post_order(payload: dict[str, Any]) -> dict[str, Any]:
                 f"http_{resp.status_code}",
                 status_code=resp.status_code,
                 payload=payload,
+                submission_unknown=(resp.status_code >= 500 or resp.status_code == 408),
             )
 
         try:
             body = resp.json()
         except ValueError:
             return _fail(payload.get("orderId"), "non_json_response",
-                         status_code=resp.status_code, payload=payload)
+                         status_code=resp.status_code, payload=payload,
+                         submission_unknown=True)
         return _ok(payload["orderId"], payload, body)
 
     # Unreachable — the for-loop always returns.
@@ -793,6 +803,9 @@ def classify_order(data: Any) -> dict[str, Any]:
         "average_price": avg,
         "terminal": terminal,
         "reject_reason": d.get("rejectReason"),
+        # found: Public returned this order (False when the lookup never
+        # got an answer, e.g. 404 or network error). Added for re-check R1/R5.
+        "found": bool(status),
     }
 
 

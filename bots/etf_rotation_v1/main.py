@@ -167,6 +167,103 @@ def _open_position(
 # so subsequent cycles see consistent state — the same pattern as paper.
 
 
+# ── Ledger write failures and the pre-BUY holdings guard (added 2026-12-23,
+#    independent re-check R1) ────────────────────────────────────────────
+#
+# Reproduced in simulation: when bot_positions writes failed, a filled SGOV
+# BUY left no open row, the next hourly cycle saw "nothing held" and bought
+# $100 again: 4 cycles, 4 buys, every run reported success. With bot_trades
+# writes failing too the daily trade cap never counted them (7 in 7 hours).
+# A BUY whose POST timed out after Public accepted it was likewise treated
+# as failed and bought again each hour.
+#
+# Two changes:
+#   * every ledger write on the live path is checked; a failed write is an
+#     error (LEDGER_WRITE_FAILED) and the run is not a success;
+#   * before any live BUY the account's actual holding is compared with the
+#     ledger. If the account already holds the symbol beyond what the ledger
+#     records (a fill the ledger lost, an order whose answer was lost, or
+#     shares held for another reason), the BUY is refused (HOLDING_UNTRACKED)
+#     until a person reconciles. An unreadable holding also refuses.
+
+_WRITE_FAILURES = [0]
+
+
+def _ledger_write(ok: Optional[bool], what: str, symbol: str,
+                  run_id: Optional[str]) -> bool:
+    """Record a failed live ledger write. `ok` is the writer's return value."""
+    if ok is False:
+        _WRITE_FAILURES[0] += 1
+        print(f"[etf]   LEDGER WRITE FAILED: {what} {symbol}")
+        league.log_event(
+            "LEDGER_WRITE_FAILED", symbol=symbol,
+            message=f"{what} failed; ledger may not match the account",
+            metadata={"write": what}, run_id=run_id,
+        )
+        return False
+    return True
+
+
+def _take_write_failures() -> int:
+    n = _WRITE_FAILURES[0]
+    _WRITE_FAILURES[0] = 0
+    return n
+
+
+def _is_live_lot(pos: Optional[dict]) -> bool:
+    """A row that records shares a real order bought (not paper, not dry run)."""
+    if not pos or pos.get("is_paper") is not False:
+        return False
+    meta = pos.get("metadata") or {}
+    return not (isinstance(meta, dict) and meta.get("dry_run"))
+
+
+def _buy_holdings_guard(run_id: Optional[str], symbol: str) -> bool:
+    """True when a live BUY of `symbol` may proceed (see block comment)."""
+    if equities._is_dry_run(None):  # noqa: SLF001 - no account in dry run
+        return True
+    read_ok, pos = league.read_open_position(symbol)
+    if not read_ok:
+        league.log_event("LEDGER_READ_FAILED", symbol=symbol,
+                         message="open row unreadable; BUY refused", run_id=run_id)
+        print(f"[etf]   BUY {symbol} refused: ledger row unreadable")
+        return False
+    ledger_qty = float(pos.get("quantity") or 0.0) if _is_live_lot(pos) else 0.0
+    held = equities.get_held_quantity(symbol)
+    if held is None:
+        league.log_event("HOLDINGS_UNKNOWN", symbol=symbol,
+                         message="could not read the account's holding; BUY refused",
+                         run_id=run_id)
+        print(f"[etf]   BUY {symbol} refused: holding unknown")
+        return False
+    if float(held) - ledger_qty > _DUST_QTY:
+        league.log_event(
+            "HOLDING_UNTRACKED", symbol=symbol,
+            message=(f"account holds {held} but the ledger records {ledger_qty}; "
+                     f"BUY refused until reconciled"),
+            metadata={"held_qty": held, "ledger_qty": ledger_qty}, run_id=run_id,
+        )
+        print(f"[etf]   BUY {symbol} refused: account holds {held}, ledger {ledger_qty}")
+        return False
+    return True
+
+
+def _submission_unknown(run_id: Optional[str], symbol: str, side: str,
+                        result: dict) -> Optional[dict]:
+    """The POST got no usable answer but may have reached Public. Look the
+    order up; return its outcome if Public knows it, else None (caller then
+    records the order as pending so nothing is resubmitted)."""
+    order_id = result.get("order_id")
+    league.log_event(
+        "ORDER_SUBMISSION_UNKNOWN", symbol=symbol,
+        message=f"{side} {order_id}: {result.get('error')}; checking with Public",
+        metadata={"order_id": order_id, "status_code": result.get("status_code")},
+        run_id=run_id,
+    )
+    print(f"[etf]   {side} {symbol} submission unknown ({result.get('error')}); looking up {order_id}")
+    return equities.get_order_outcome(str(order_id))
+
+
 def _live_open_position(
     run_id: Optional[str],
     symbol: str,
@@ -181,6 +278,8 @@ def _live_open_position(
     fallback_price is the bar close: used as the booked price only when
     Public reports a fill without an average price (flagged as estimated),
     and in dry-run mode where no real order exists."""
+    if not _buy_holdings_guard(run_id, symbol):
+        return None
     ok, reason_code = risk.preflight(action="BUY", symbol=symbol, amount_usd=dollars)
     if not ok:
         league.log_event(
@@ -191,6 +290,17 @@ def _live_open_position(
         return None
 
     result = equities.place_market_buy(symbol, dollars)
+    if not result["ok"] and result.get("submission_unknown") and result.get("order_id"):
+        outcome = _submission_unknown(run_id, symbol, "BUY", result)
+        _apply_order_outcome(
+            run_id, symbol, side="BUY", order_id=str(result["order_id"]),
+            outcome=outcome, booked_qty=0.0, position_qty=0.0, entry_price=None,
+            fallback_price=fallback_price, reason=reason, submitted_qty=None,
+            pre_trade=result.get("pre_trade") or {}, pos_metadata=None,
+        )
+        if outcome["outcome"] == equities.OUTCOME_FILLED and outcome["terminal"]:
+            return outcome["filled_quantity"]
+        return None
     if not result["ok"]:
         league.log_event(
             "ORDER_FAILED", symbol=symbol,
@@ -341,6 +451,21 @@ def _live_close_position(
         return None
 
     result = equities.place_market_sell(symbol, qty)
+    if not result["ok"] and result.get("submission_unknown") and result.get("order_id"):
+        outcome = _submission_unknown(run_id, symbol, "SELL", result)
+        done = _apply_order_outcome(
+            run_id, symbol, side="SELL", order_id=str(result["order_id"]),
+            outcome=outcome, booked_qty=0.0, position_qty=recorded,
+            entry_price=entry_price, fallback_price=fallback_exit_price,
+            reason=reason, submitted_qty=float(qty),
+            pre_trade=result.get("pre_trade") or {}, pos_metadata=pos_metadata,
+        )
+        if not done:
+            return None
+        px = outcome["average_price"] or fallback_exit_price
+        f = outcome["filled_quantity"]
+        return (((px - entry_price) * f) if entry_price > 0 else 0.0,
+                ((px / entry_price) - 1.0) if entry_price > 0 else 0.0)
     if not result["ok"]:
         league.log_event(
             "ORDER_FAILED", symbol=symbol,
@@ -468,16 +593,16 @@ def _apply_order_outcome(
                                  "booked_qty": booked_qty,
                                  "submitted_qty": submitted_qty}
         if side == "BUY" and position_qty <= 0 and booked_qty <= 0:
-            league.upsert_position(symbol=symbol, asset_class="etf",
+            _ledger_write(league.upsert_position(symbol=symbol, asset_class="etf",
                                    status="open", quantity=0.0,
                                    entry_at=_utcnow_iso(), amount_usd=0.0,
-                                   is_paper=False, metadata=meta)
+                                   is_paper=False, metadata=meta), "bot_positions write", symbol, run_id)
         else:
-            league.upsert_position(symbol=symbol, asset_class="etf",
+            _ledger_write(league.upsert_position(symbol=symbol, asset_class="etf",
                                    status="open", quantity=position_qty,
                                    entry_price=entry_price,
                                    amount_usd=(entry_price or 0.0) * position_qty,
-                                   is_paper=False, metadata=meta)
+                                   is_paper=False, metadata=meta), "bot_positions write", symbol, run_id)
         return False
 
     if side == "BUY":
@@ -493,18 +618,18 @@ def _apply_order_outcome(
                     if base > 0 else price
             else:
                 entry = entry_price
-            league.upsert_position(
+            _ledger_write(league.upsert_position(
                 symbol=symbol, asset_class="etf", status="open",
                 quantity=total, entry_price=entry,
                 entry_at=_utcnow_iso() if base <= 0 and booked_qty <= 0 else None,
                 amount_usd=(entry or 0.0) * total, is_paper=False, metadata=meta,
-            )
+            ), "bot_positions write", symbol, run_id)
         elif booked_qty <= 0 and base <= 0:
             # Terminal, nothing filled. A zero-quantity placeholder row may
             # exist from an earlier pending cycle: close it as unfilled.
-            league.close_position(symbol=symbol, exit_at=_utcnow_iso(),
+            _ledger_write(league.close_position(symbol=symbol, exit_at=_utcnow_iso(),
                                   pnl_usd=0.0, pnl_pct=0.0,
-                                  close_reason="order_not_filled")
+                                  close_reason="order_not_filled"), "bot_positions close", symbol, run_id)
     else:  # SELL
         remaining = float(position_qty or 0.0) - filled
         if new_qty > 1e-12:
@@ -517,10 +642,10 @@ def _apply_order_outcome(
         if not pending and filled > 0 and (whole_order or remaining < _DUST_QTY):
             pnl_usd = ((price - entry_price) * filled) if entry_price else 0.0
             pnl_pct = ((price / entry_price) - 1.0) if entry_price else 0.0
-            league.close_position(
+            _ledger_write(league.close_position(
                 symbol=symbol, exit_price=price, exit_at=_utcnow_iso(),
                 pnl_usd=pnl_usd, pnl_pct=pnl_pct, close_reason=reason,
-            )
+            ), "bot_positions close", symbol, run_id)
             if remaining >= _DUST_QTY:
                 league.log_event(
                     "POSITION_RESIDUAL", symbol=symbol,
@@ -531,12 +656,12 @@ def _apply_order_outcome(
                               "filled_qty": filled}, run_id=run_id,
                 )
         else:
-            league.upsert_position(
+            _ledger_write(league.upsert_position(
                 symbol=symbol, asset_class="etf", status="open",
                 quantity=max(remaining, 0.0), entry_price=entry_price,
                 amount_usd=(entry_price or 0.0) * max(remaining, 0.0),
                 is_paper=False, metadata=meta,
-            )
+            ), "bot_positions write", symbol, run_id)
 
     if outcome["outcome"] == equities.OUTCOME_FILLED and not pending:
         return True
@@ -561,18 +686,18 @@ def _book_fill(run_id, symbol, side, order_id, filled, price, booked_qty,
     """One bot_trades row per order, holding the order's CUMULATIVE fill
     (Public's averagePrice is the average over all fills so far)."""
     if booked_qty and booked_qty > 0:
-        league.update_trade_fill(
+        _ledger_write(league.update_trade_fill(
             order_id, quantity=filled, price=price, amount_usd=filled * price,
             pnl_usd=pnl_usd, pnl_pct=pnl_pct, metadata=trade_meta,
-        )
+        ), "bot_trades update", symbol, run_id)
         return
-    league.log_trade(
+    _ledger_write(league.log_trade(
         symbol=symbol, side=side, asset_class="etf",
         quantity=filled, price=price, amount_usd=filled * price,
         pnl_usd=pnl_usd, pnl_pct=pnl_pct,
         reason=reason, strategy="etf_rotation_v1", is_paper=False,
         order_id=order_id, run_id=run_id, metadata=trade_meta,
-    )
+    ), "bot_trades insert", symbol, run_id)
 
 
 def _reconcile_pending_orders(run_id: Optional[str]) -> Optional[int]:
@@ -728,6 +853,7 @@ def run_cycle() -> str:
 
     run_id = league.start_run("cron")
     print(f"[etf] league run_id={run_id}")
+    _take_write_failures()  # count only this cycle's failed ledger writes
 
     try:
         if s.get("ledger_unavailable"):
@@ -746,6 +872,14 @@ def run_cycle() -> str:
             # Resolve orders an earlier cycle left working before deciding
             # anything new (review F2, 2026-12-23).
             unresolved = _reconcile_pending_orders(run_id)
+            wf = _take_write_failures()
+            if wf and unresolved is not None:
+                # Re-check R1: reconciliation could not record what Public
+                # reported; the ledger no longer matches the account.
+                error_count += wf
+                final_status = "failed"
+                print(f"[etf] {wf} ledger write(s) failed during reconciliation; no new orders")
+                return final_status
             if unresolved is None:
                 league.log_event(
                     "LEDGER_READ_FAILED",
@@ -883,6 +1017,11 @@ def run_cycle() -> str:
                         recorded_qty=qty,
                         pos_metadata=pos.get("metadata") or {},
                     )
+                    wf = _take_write_failures()
+                    error_count += wf
+                    if result is not None and wf:
+                        trade_count += 1  # it traded, but the ledger write failed
+                        continue
                     if result is None:
                         # risk refused or order failed — already logged, count as error.
                         error_count += 1
@@ -974,6 +1113,11 @@ def run_cycle() -> str:
                 qty = _live_open_position(
                     run_id, sym, per_symbol, price, reason="regime_change",
                 )
+                wf = _take_write_failures()
+                error_count += wf
+                if qty is not None and wf:
+                    trade_count += 1  # it traded, but the ledger write failed
+                    continue
                 if qty is None:
                     error_count += 1
                     continue

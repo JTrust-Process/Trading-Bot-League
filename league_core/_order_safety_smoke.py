@@ -63,6 +63,11 @@ class FakeLeague:
         p = self.positions.get(symbol)
         return dict(p, id=symbol) if p else None
 
+    def read_open_position(self, symbol, cfg=None):
+        if not self.ledger_ok:
+            return False, None
+        return True, self._get_open_position(cfg, symbol)
+
     def log_event(self, event_type, **kw):
         self.events.append(event_type)
 
@@ -137,7 +142,7 @@ def _etf(fake: FakeLeague, held=None):
     from league_core.public_api import equities as EQ
     M.league = fake
     eq = types.SimpleNamespace(**{k: getattr(EQ, k) for k in dir(EQ) if not k.startswith("__")})
-    eq.get_held_quantity = lambda sym: held
+    eq.get_held_quantity = held if callable(held) else (lambda sym: held)
     eq._is_dry_run = lambda explicit: False
     M.equities = eq
     M._fetch_close = lambda sym: 100.0
@@ -294,7 +299,7 @@ def test_etf_cycle() -> None:
         f.start_run = lambda *a, **k: "run-1"
         f.end_run = lambda **kw: runs.append(kw)
         f.get_max_order_usd = lambda bot_id=None: 110.0
-        M_ = _etf(f, held=10_000.0)
+        M_ = _etf(f, held=lambda sym: 0.0 if sym == "SGOV" else 10_000.0)
         S.league = f
         M_.get_public_bars = bars
         calls: list = []

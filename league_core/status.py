@@ -308,17 +308,21 @@ def log_trade(
     order_id: Optional[str] = None,
     run_id: Optional[str] = None,
     metadata: Optional[dict[str, Any]] = None,
-) -> None:
+) -> bool:
     """Insert a row into bot_trades. Fail-silent. asset_class must match the
     CHECK constraint: 'equity'|'etf'|'crypto'|'bond'|'option'|'option_spread'.
+
+    Returns True when the row was written (or the League is not configured,
+    so there is nothing to write to), False when the write failed. Callers
+    that trade real money check it (added 2026-12-23, re-check R1).
     """
     cfg = _config()
     if cfg is None:
-        return
+        return True
     side_u = (side or "").upper()
     if side_u not in ("BUY", "SELL", "SHORT", "COVER"):
         _print(f"log_trade: invalid side={side!r}; skipping")
-        return
+        return False
     row: dict[str, Any] = {
         "bot_id":      cfg["bot_id"],
         "run_id":      run_id,
@@ -338,7 +342,7 @@ def log_trade(
         "order_id":    order_id,
         "metadata":    metadata or {},
     }
-    _post(cfg, "bot_trades", [row], upsert=False)
+    return _post(cfg, "bot_trades", [row], upsert=False) is not None
 
 
 def update_trade_fill(
@@ -412,18 +416,24 @@ def upsert_position(
     close_reason: Optional[str] = None,
     is_paper: bool = False,
     metadata: Optional[dict[str, Any]] = None,
-) -> None:
+) -> bool:
     """Insert OR update a bot_positions row. NOT a true upsert at the DB level
     because (bot_id, symbol) has a partial unique index only on status='open' —
     so we do read-then-write: pick the existing open row for this symbol or
-    insert a fresh one. Fail-silent."""
+    insert a fresh one. Fail-silent.
+
+    Returns True on success, False when the read or the write failed
+    (added 2026-12-23, re-check R1/R4). A failed read no longer falls
+    through to inserting a second open row."""
     cfg = _config()
     if cfg is None:
-        return
+        return True
     # Find existing open row for this (bot_id, symbol). Closed positions
     # accumulate as historical records and we don't reopen them.
     if status == "open":
-        existing = _get_open_position(cfg, symbol)
+        read_ok, existing = read_open_position(symbol, cfg=cfg)
+        if not read_ok:
+            return False
         if existing is not None:
             patch: dict[str, Any] = {
                 "quantity":   quantity,
@@ -433,9 +443,8 @@ def upsert_position(
             }
             if entry_at is not None:
                 patch["entry_at"] = entry_at
-            _patch(cfg, "bot_positions",
-                   f"id=eq.{existing['id']}", patch)
-            return
+            return _patch(cfg, "bot_positions",
+                          f"id=eq.{existing['id']}", patch)
     row: dict[str, Any] = {
         "bot_id":       cfg["bot_id"],
         "symbol":       symbol,
@@ -453,7 +462,7 @@ def upsert_position(
         "is_paper":     bool(is_paper),
         "metadata":     metadata or {},
     }
-    _post(cfg, "bot_positions", [row], upsert=False)
+    return _post(cfg, "bot_positions", [row], upsert=False) is not None
 
 
 def close_position(
@@ -464,15 +473,20 @@ def close_position(
     pnl_usd: Optional[float] = None,
     pnl_pct: Optional[float] = None,
     close_reason: Optional[str] = None,
-) -> None:
+) -> bool:
     """Flip the open bot_positions row for (bot_id, symbol) to status='closed'.
-    No-op if no open row exists. Fail-silent."""
+    No-op if no open row exists. Fail-silent.
+
+    Returns False when the read or the write failed, True otherwise
+    (including "no open row": nothing to close). Added 2026-12-23."""
     cfg = _config()
     if cfg is None:
-        return
-    existing = _get_open_position(cfg, symbol)
+        return True
+    read_ok, existing = read_open_position(symbol, cfg=cfg)
+    if not read_ok:
+        return False
     if existing is None:
-        return
+        return True
     patch = {
         "status":       "closed",
         "exit_price":   exit_price,
@@ -481,7 +495,7 @@ def close_position(
         "pnl_pct":      pnl_pct,
         "close_reason": close_reason,
     }
-    _patch(cfg, "bot_positions", f"id=eq.{existing['id']}", patch)
+    return _patch(cfg, "bot_positions", f"id=eq.{existing['id']}", patch)
 
 
 def get_max_order_usd(bot_id: Optional[str] = None) -> Optional[float]:
@@ -624,9 +638,21 @@ def get_open_symbols(
 
 
 def _get_open_position(cfg: dict[str, str], symbol: str) -> Optional[dict[str, Any]]:
-    """Fetch the open bot_positions row for (bot_id, symbol) or None."""
-    if requests is None:
-        return None
+    """Fetch the open bot_positions row for (bot_id, symbol) or None.
+    None means "no row" OR "read failed"; use read_open_position() where
+    the difference matters (anything that places or books orders)."""
+    return read_open_position(symbol, cfg=cfg)[1]
+
+
+def read_open_position(
+    symbol: str, *, cfg: Optional[dict[str, str]] = None,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """(read_ok, row). read_ok is False when the row could not be read, so a
+    caller never mistakes an outage for "no open position". Added
+    2026-12-23 (re-check R4, F6)."""
+    cfg = cfg or _config()
+    if cfg is None or requests is None:
+        return False, None
     url = (
         f"{cfg['url']}/rest/v1/bot_positions"
         f"?bot_id=eq.{cfg['bot_id']}&symbol=eq.{symbol}&status=eq.open"
@@ -641,17 +667,19 @@ def _get_open_position(cfg: dict[str, str], symbol: str) -> Optional[dict[str, A
         resp = requests.get(url, headers=headers, timeout=5.0)
     except Exception as e:  # noqa: BLE001
         _print(f"GET bot_positions failed: {e!r}")
-        return None
+        return False, None
     if resp.status_code >= 400:
         _print(f"GET bot_positions status={resp.status_code} body={resp.text[:200]}")
-        return None
+        return False, None
     try:
         rows = resp.json()
     except Exception:  # noqa: BLE001
-        return None
-    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
-        return rows[0]
-    return None
+        return False, None
+    if not isinstance(rows, list):
+        return False, None
+    if rows and isinstance(rows[0], dict):
+        return True, rows[0]
+    return True, None
 
 
 def request_approval(

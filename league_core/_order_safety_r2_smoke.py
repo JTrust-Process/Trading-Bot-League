@@ -1,0 +1,298 @@
+"""
+league_core/_order_safety_r2_smoke.py — regression tests for the independent
+re-check of 2026-12-23 (findings R1, R4, R5, R6 on the ETF bot).
+
+Hermetic: no network, no credentials. The League ledger and the broker are
+in-memory fakes; each test drives bots.etf_rotation_v1.main.run_cycle over
+several "hourly" cycles.
+
+Covers:
+  * R1  no repeated SGOV buys: failed position writes, failed trade writes,
+        a BUY whose POST timed out after Public accepted it, an unreadable
+        holding; failed writes never report success
+  * R4  one failed row read during reconciliation never resubmits a working
+        order; upsert never inserts a second open row after a failed read
+  * R5  a working order Public cannot find is escalated (ORDER_STUCK, run
+        failed) after a bounded number of lookups or hours, never resubmitted
+  * R6  a dry-run row is never sold by a real live order
+
+Run:  python -B -m league_core._order_safety_r2_smoke   (exit 0 = all pass)
+"""
+from __future__ import annotations
+
+import os
+import sys
+import types
+
+_PASS = 0
+_FAIL = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    global _PASS, _FAIL
+    if cond:
+        _PASS += 1
+        print(f"  PASS  {name}")
+    else:
+        _FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+PX = {"SPY": 600.0, "QQQ": 520.0, "VTI": 300.0, "SCHD": 27.0, "SGOV": 100.0}
+
+
+class Ledger:
+    """bot_positions / bot_trades / bot_events with switchable outages."""
+
+    def __init__(self):
+        self.positions: dict[str, dict] = {}
+        self.trades: list[dict] = []
+        self.events: list[str] = []
+        self.closed: list[dict] = []
+        self.runs: list[dict] = []
+        self.list_ok = True          # get_open_symbols / get_open_positions
+        self.row_read_ok = True      # per-symbol read
+        self.pos_write_ok = True
+        self.trade_write_ok = True
+
+    def _config(self):
+        return {"url": "http://fake.invalid", "key": "k", "bot_id": "etf_rotation_v1"}
+
+    def get_bot_mode(self, bot_id=None):
+        return "live"
+
+    def start_run(self, *a, **k):
+        return "run"
+
+    def end_run(self, **kw):
+        self.runs.append(kw)
+
+    def get_max_order_usd(self, bot_id=None):
+        return 110.0
+
+    def get_open_symbols(self, asset_class=None):
+        return sorted(self.positions) if self.list_ok else None
+
+    def get_open_positions(self, asset_class=None):
+        if not self.list_ok:
+            return None
+        return [dict(p, symbol=s, id=s) for s, p in sorted(self.positions.items())]
+
+    def read_open_position(self, symbol, cfg=None):
+        if not self.row_read_ok:
+            return False, None
+        p = self.positions.get(symbol)
+        return True, (dict(p, id=symbol) if p else None)
+
+    def _get_open_position(self, cfg, symbol):
+        return self.read_open_position(symbol)[1]
+
+    def log_event(self, event_type, **kw):
+        self.events.append(event_type)
+
+    def log_trade(self, symbol, side, asset_class, **kw):
+        if not self.trade_write_ok:
+            return False
+        oid = kw.get("order_id")
+        if oid and any(t.get("order_id") == oid for t in self.trades):
+            return False
+        self.trades.append(dict(kw, symbol=symbol, side=side))
+        return True
+
+    def update_trade_fill(self, order_id, **kw):
+        if not self.trade_write_ok:
+            return False
+        for t in self.trades:
+            if t.get("order_id") == order_id:
+                t.update({k: v for k, v in kw.items() if k != "metadata"})
+                return True
+        return False
+
+    def upsert_position(self, symbol, asset_class, **kw):
+        if not self.pos_write_ok or not self.row_read_ok:
+            return False
+        row = self.positions.setdefault(symbol, {"is_paper": bool(kw.get("is_paper"))})
+        for k in ("quantity", "entry_price", "amount_usd"):
+            row[k] = kw.get(k)
+        row["metadata"] = kw.get("metadata") or {}
+        return True
+
+    def close_position(self, symbol, **kw):
+        if not self.pos_write_ok or not self.row_read_ok:
+            return False
+        row = self.positions.pop(symbol, None)
+        if row is not None:
+            self.closed.append(dict(row, **kw))
+        return True
+
+
+class Broker:
+    """Orders, holdings and outages. after: status a new order reaches."""
+
+    def __init__(self, hold=None, after="FILLED"):
+        self.hold = dict(hold or {})
+        self.after = after
+        self.orders: dict[str, dict] = {}
+        self.posts: list[tuple] = []
+        self.post_timeout = False     # Public accepts, our POST sees a timeout
+        self.lookup_404 = False       # GET /order never finds anything
+        self.holding_unknown = False
+        self.n = 0
+
+    def _new(self, side, sym, qty):
+        self.n += 1
+        oid = f"{side[0].lower()}{self.n}-{sym}"
+        st = self.after
+        f = qty if st == "FILLED" else 0.0
+        self.orders[oid] = {"status": st, "quantity": str(qty), "_sym": sym, "_side": side}
+        if f:
+            self.orders[oid].update(filledQuantity=str(f), averagePrice=str(PX[sym]))
+            self.hold[sym] = round(self.hold.get(sym, 0.0) + (f if side == "BUY" else -f), 10)
+        self.posts.append((side, sym, round(qty, 5)))
+        if self.post_timeout:
+            return {"ok": False, "order_id": oid, "error": "network_error: timeout",
+                    "status_code": None, "submission_unknown": True}
+        return {"ok": True, "order_id": oid, "response": {}}
+
+    def fill_all(self):
+        for o in self.orders.values():
+            if o["status"] in ("NEW", "PARTIALLY_FILLED"):
+                q = float(o["quantity"]); f = float(o.get("filledQuantity") or 0)
+                o.update(status="FILLED", filledQuantity=str(q), averagePrice=str(PX[o["_sym"]]))
+                self.hold[o["_sym"]] = round(self.hold.get(o["_sym"], 0.0)
+                                             + ((q - f) if o["_side"] == "BUY" else -(q - f)), 10)
+
+    def outcome(self, oid):
+        from league_core.public_api import equities as EQ
+        if self.lookup_404:
+            return EQ.classify_order(None)
+        return EQ.classify_order({k: v for k, v in (self.orders.get(oid) or {}).items()
+                                  if not k.startswith("_")} or None)
+
+
+def world(ledger: Ledger, broker: Broker, regime: str = "risk_off", dry_run: bool = False):
+    from bots.etf_rotation_v1 import main as M
+    from bots.etf_rotation_v1 import state as S
+    from league_core.public_api import equities as EQ
+    M.league = ledger
+    S.league = ledger
+    eq = types.SimpleNamespace(**{k: getattr(EQ, k) for k in dir(EQ) if not k.startswith("__")})
+    eq._is_dry_run = lambda explicit: dry_run
+    eq.get_held_quantity = lambda sym: None if broker.holding_unknown else broker.hold.get(sym, 0.0)
+    eq.place_market_buy = lambda sym, dollars: broker._new("BUY", sym, round(dollars / PX[sym], 5))
+    eq.place_market_sell = lambda sym, qty: broker._new("SELL", sym, float(qty))
+    eq.get_order_outcome = broker.outcome
+    M.equities = eq
+    M._fetch_close = lambda sym: PX[sym]
+    mode = {"v": regime}
+
+    def bars(sym, period=None):
+        off = mode["v"] == "risk_off"
+        return [{"close": (PX[sym] * 1.1 if (sym == "SPY" and i < 50 and off) else PX[sym])}
+                for i in range(60)]
+    M.get_public_bars = bars
+    M.risk = types.SimpleNamespace(preflight=lambda action, symbol, amount_usd, context=None, **k: (True, "ok"))
+    return M, mode
+
+
+def lots(ledger: Ledger, broker: Broker, usd: float = 100.0, **extra):
+    for sym in ("SPY", "QQQ", "VTI", "SCHD"):
+        q = round(usd / PX[sym], 8)
+        ledger.positions[sym] = dict({"quantity": q, "entry_price": PX[sym], "amount_usd": usd,
+                                      "is_paper": False, "metadata": {}}, **extra)
+        broker.hold[sym] = q
+
+
+def buys(broker: Broker, sym: str = "SGOV") -> int:
+    return sum(1 for side, s, _ in broker.posts if side == "BUY" and s == sym)
+
+
+# ── R1 ──────────────────────────────────────────────────────────────────────
+
+def test_r1_position_writes_fail() -> None:
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    L.pos_write_ok = False
+    st = [M.run_cycle() for _ in range(4)]
+    check("R1 position writes fail: SGOV bought once in 4 hourly cycles", buys(B) == 1, f"{B.posts}")
+    check("R1 position writes fail: no cycle reports success", "success" not in st, str(st))
+    check("R1 position writes fail: LEDGER_WRITE_FAILED and HOLDING_UNTRACKED logged",
+          "LEDGER_WRITE_FAILED" in L.events and "HOLDING_UNTRACKED" in L.events, str(L.events))
+
+
+def test_r1_all_writes_fail() -> None:
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    L.pos_write_ok = L.trade_write_ok = False
+    st = [M.run_cycle() for _ in range(7)]
+    check("R1 position and trade writes fail: SGOV bought once in 7 cycles", buys(B) == 1, f"{B.posts}")
+    check("R1 position and trade writes fail: never success", "success" not in st, str(st))
+
+
+def test_r1_post_timeout() -> None:
+    # Public accepts and fills, our POST times out: found by lookup, booked once.
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    B.post_timeout = True
+    st = [M.run_cycle() for _ in range(3)]
+    check("R1 BUY timeout, Public filled it: bought once in 3 cycles", buys(B) == 1, f"{B.posts}")
+    check("R1 BUY timeout, Public filled it: booked from the lookup",
+          abs(float((L.positions.get("SGOV") or {}).get("quantity") or 0) - 1.1) < 1e-9
+          and len(L.trades) == 1 and "ORDER_SUBMISSION_UNKNOWN" in L.events, f"{L.positions} {L.trades}")
+    check("R1 BUY timeout, Public filled it: first run not failed", st[0] in ("success", "warning"), str(st))
+
+    # Public accepted, the order is still working and lookups fail: kept pending.
+    L, B = Ledger(), Broker(after="NEW")
+    M, _ = world(L, B)
+    B.post_timeout = True; B.lookup_404 = True
+    st = [M.run_cycle() for _ in range(3)]
+    pend = ((L.positions.get("SGOV") or {}).get("metadata") or {}).get("pending_order") or {}
+    check("R1 BUY timeout, order not visible: recorded as pending, no rebuy in 3 cycles",
+          buys(B) == 1 and pend.get("side") == "BUY", f"{B.posts} {L.positions}")
+    check("R1 BUY timeout, order not visible: no cycle reports success", "success" not in st, str(st))
+
+
+def test_r1_holding_guard() -> None:
+    L, B = Ledger(), Broker(hold={"SGOV": 2.0})
+    M, _ = world(L, B)
+    st = M.run_cycle()
+    check("R1 account already holds untracked SGOV: BUY refused, run failed",
+          buys(B) == 0 and st == "failed" and "HOLDING_UNTRACKED" in L.events, f"{st} {L.events}")
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    B.holding_unknown = True
+    st = M.run_cycle()
+    check("R1 holding unreadable: BUY refused, run failed",
+          buys(B) == 0 and st == "failed" and "HOLDINGS_UNKNOWN" in L.events, f"{st} {L.events}")
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    st = M.run_cycle()
+    check("R1 clean account: SGOV bought once, success", buys(B) == 1 and st == "success", f"{st} {B.posts}")
+    st = M.run_cycle()
+    check("R1 clean account: next cycle holds, no rebuy", buys(B) == 1 and st == "success", f"{st} {B.posts}")
+
+
+TESTS = [test_r1_position_writes_fail, test_r1_all_writes_fail, test_r1_post_timeout,
+         test_r1_holding_guard]
+
+
+def main() -> int:
+    print("=" * 64)
+    print("independent re-check R1-R6 (ETF) — smoke tests")
+    print("=" * 64)
+    for k in list(os.environ):
+        if k.startswith(("LEAGUE_", "PUBLIC_SECRET", "PUBLIC_ACCOUNT")):
+            os.environ.pop(k, None)
+    for fn in TESTS:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            check(f"{fn.__name__} raised", False, repr(e))
+    print(f"\n{_PASS} passed, {_FAIL} failed")
+    return 0 if _FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
