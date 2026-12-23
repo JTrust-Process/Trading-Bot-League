@@ -670,6 +670,15 @@ def reduce_recorded_quantity(symbol: str, sstate: Dict[str, Any], sold: float) -
         _block_symbol(symbol, f"sold {sold} but lowering the ledger quantity failed: {e}")
 
 
+def _notify_sell_safe(*args: Any) -> None:
+    """Round 3c (reviewer P2): the ledger row is closed first; a failing
+    notification afterwards must not stop the run or reopen anything."""
+    try:
+        notify_sell(*args)
+    except Exception as e:
+        print_status("NOTIFY_ERROR", f"sell notification failed: {e}")
+
+
 def close_position(
     symbol: str,
     exit_price: float,
@@ -2482,15 +2491,15 @@ def run_live_cycle(
                 details=f"LOCKDOWN days_left={days_left} qty={qty:.8f}",
             )
             print_status("SELL_SUBMITTED", f"{sym} LOCKDOWN qty={qty:.8f}")
-            # Book the close so Supabase doesn't keep showing an open position.
-            try:
-                notify_sell(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"],
-                            snap["value"], "lockdown")
-                close_position(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"], "lockdown")
-                for _k in _ENTRY_STATE_KEYS:
-                    sym_state(state, sym).pop(_k, None)
-            except Exception:
-                pass
+            # Book the close FIRST (round 3c, reviewer P2): the open row is the
+            # bot's only ownership record, so a notification failure must not
+            # leave it open (later runs would sell the owner's shares).
+            # close_position never raises; a failed write blocks the symbol.
+            close_position(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"], "lockdown")
+            for _k in _ENTRY_STATE_KEYS:
+                sym_state(state, sym).pop(_k, None)
+            _notify_sell_safe(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"],
+                              snap["value"], "lockdown")
         save_state(state)
         return
 
@@ -2742,8 +2751,8 @@ def run_live_cycle(
             if _disc_pnl_pct is None and true_entry > 0:
                 _disc_pnl_pct = (actual_exit - true_entry) / true_entry
                 _disc_pnl_usd = _disc_pnl_pct * true_amount
-            notify_sell(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "momentum_exit")
             close_position(sym, actual_exit, true_pnl_pct, true_pnl_usd, "momentum_exit")
+            _notify_sell_safe(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "momentum_exit")
             sstate["halt_until_day_key_et"] = dkey
             continue
 
@@ -2807,8 +2816,8 @@ def run_live_cycle(
             #      system were the only ones that told you nothing.
             _kill_exit_price = float(fill["price"] or current_price or 0)
             try:
-                notify_sell(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "daily_loss_limit")
                 close_position(sym, _kill_exit_price, pnl_pct, pnl_usd, "daily_loss_limit")
+                _notify_sell_safe(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "daily_loss_limit")
             except Exception as _bk_err:
                 append_log(log_file, "BOOKKEEPING_ERROR", symbol=sym,
                     details=f"DAILY_LOSS_LIMIT close_position failed: {_bk_err}")
@@ -2856,8 +2865,8 @@ def run_live_cycle(
             # is here (added 2026-08-08).
             _kill_exit_price = float(fill["price"] or current_price or 0)
             try:
-                notify_sell(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "max_drawdown")
                 close_position(sym, _kill_exit_price, pnl_pct, pnl_usd, "max_drawdown")
+                _notify_sell_safe(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "max_drawdown")
             except Exception as _bk_err:
                 append_log(log_file, "BOOKKEEPING_ERROR", symbol=sym,
                     details=f"MAX_DRAWDOWN close_position failed: {_bk_err}")
@@ -3048,8 +3057,8 @@ def run_live_cycle(
             if _disc_pnl_pct is None and true_entry > 0:
                 _disc_pnl_pct = (actual_exit - true_entry) / true_entry
                 _disc_pnl_usd = _disc_pnl_pct * true_amount
-            notify_sell(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_tp")
             close_position(sym, actual_exit, true_pnl_pct, true_pnl_usd, "dynamic_tp")
+            _notify_sell_safe(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_tp")
             sstate["halt_until_day_key_et"] = dkey
 
         elif pnl_pct <= -dynamic_sl:
@@ -3115,8 +3124,8 @@ def run_live_cycle(
             if _disc_pnl_pct is None and true_entry > 0:
                 _disc_pnl_pct = (actual_exit - true_entry) / true_entry
                 _disc_pnl_usd = _disc_pnl_pct * true_amount
-            notify_sell(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_sl")
             close_position(sym, actual_exit, true_pnl_pct, true_pnl_usd, "dynamic_sl")
+            _notify_sell_safe(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_sl")
             sstate["halt_until_day_key_et"] = dkey
             trigger_cooldown(sstate, loss_cooldown_days)
 

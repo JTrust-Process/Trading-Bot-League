@@ -423,6 +423,23 @@ def main() -> int:
     check("exit snapshots are gated on bot_owned_quantity before any sell",
           src_all.find("bot_owned_quantity(") != -1
           and src_all.find("bot_owned_quantity(") < src_all.find("place_market_sell_quantity("))
+    # P2: every exit closes the ledger row before the notification, and the
+    # notification cannot raise out of the run.
+    import re as _re2
+    closes = [m.start() for m in _re2.finditer(r"\bclose_position\(sym", src_all)]
+    raw_notifies = [m.start() for m in _re2.finditer(r"(?<!_)\bnotify_sell\(sym", src_all)]
+    safe = [m.start() for m in _re2.finditer(r"_notify_sell_safe\(sym", src_all)]
+    check("P2 no exit calls notify_sell directly; six exits close then notify",
+          not raw_notifies and len(closes) == 6 and len(safe) == 6
+          and all(c < n for c, n in zip(sorted(closes), sorted(safe))), f"{closes} {safe} {raw_notifies}")
+    bot_notify = bot.notify_sell
+    bot.notify_sell = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("discord down"))
+    try:
+        bot._notify_sell_safe("SCHD", 1.0, 0.0, 0.0, 1.0, "x"); ok_n = True
+    except Exception:
+        ok_n = False
+    bot.notify_sell = bot_notify
+    check("P2 a failing notification does not raise", ok_n)
     check("unsellable dust with no record is logged, not alerted",
           'append_log(log_file, "DUST_HOLDING"' in src_all)
 
