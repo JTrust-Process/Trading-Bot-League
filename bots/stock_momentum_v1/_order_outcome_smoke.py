@@ -323,6 +323,8 @@ def main() -> int:
     check("exit snapshots are gated on bot_owned_quantity before any sell",
           src_all.find("bot_owned_quantity(") != -1
           and src_all.find("bot_owned_quantity(") < src_all.find("place_market_sell_quantity("))
+    check("unsellable dust with no record is logged, not alerted",
+          'append_log(log_file, "DUST_HOLDING"' in src_all)
 
     # Round 3 (reviewer B4/B5): a lost answer to an order POST is not a refusal.
     cl = object.__new__(bot.PublicClient)

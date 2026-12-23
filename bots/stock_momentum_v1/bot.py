@@ -2236,6 +2236,11 @@ def run_live_cycle(
             monitor.log_error("owned_qty_unreadable", RuntimeError(msg), symbol=sym,
                               severity="critical")
             continue
+        if owned_status == "none" and format_equity_quantity(qty) is None:
+            # Leftover below Public's 5-decimal minimum (e.g. after a sale of
+            # a 7-decimal holding): unsellable by anyone, so no alert.
+            append_log(log_file, "DUST_HOLDING", symbol=sym, details=f"account={qty}; below 5 decimals")
+            continue
         if owned_status == "none":
             msg = (f"{sym}: account holds {qty} but the bot has no record of buying "
                    f"it; treated as the owner's and never sold.")
