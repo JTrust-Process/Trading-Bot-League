@@ -227,6 +227,12 @@ def run(monitor: Monitor, run_id: str | None) -> None:
                 f"{symbol} signal={signal} price={price:.2f} gap_pct={gap_pct:.4f}",
             )
 
+            # 0. A SELL from an earlier run is still unresolved: look it up,
+            #    never send another (round 3b, reviewer N2).
+            if trader.has_pending_sell(symbol):
+                trader.resolve_pending_sell(symbol, price)
+                continue
+
             # 1. Hard exits — ALWAYS fire
             exit_reason = trader.check_exit(symbol, price)
             if exit_reason:

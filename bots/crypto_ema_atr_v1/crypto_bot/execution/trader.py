@@ -1,6 +1,10 @@
 # crypto_bot/execution/trader.py
 
+import os
+import re
 import time
+import uuid
+from datetime import datetime, timezone
 from crypto_bot.exchange.public_api import (
     get_primary_account_id,
     place_order_buy,
@@ -21,6 +25,43 @@ from crypto_bot.data.coingecko import compute_atr
 
 FILL_POLL_ATTEMPTS = 8
 FILL_POLL_DELAY    = 2.5
+
+_TERMINAL = frozenset({"FILLED", "CANCELLED", "QUEUED_CANCELLED", "REJECTED", "EXPIRED", "REPLACED"})
+PENDING_LOOKUP_FAILURES_ESCALATE = int(float(os.getenv("PENDING_LOOKUP_FAILURES_ESCALATE", "3") or 3))
+PENDING_ORDER_ESCALATE_HOURS = float(os.getenv("PENDING_ORDER_ESCALATE_HOURS", "72") or 72)
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _num(v) -> float:
+    try:
+        f = float(str(v))
+    except Exception:
+        return 0.0
+    return f if f == f and f not in (float("inf"),) and f > 0 else 0.0
+
+
+def _definite_refusal(e: Exception) -> bool:
+    """Public answered with a 4xx (other than 408/429): the order was not
+    accepted. Anything else (network error, timeout, 5xx) is unknown."""
+    m = re.match(r"HTTP (\d{3}) ", str(e))
+    return bool(m) and 400 <= int(m.group(1)) < 500 and int(m.group(1)) not in (408, 429)
+
+
+def _pending_stuck(p: dict) -> str | None:
+    if int(p.get("lookups") or 0) >= PENDING_LOOKUP_FAILURES_ESCALATE:
+        return f"Public could not find the order on {p['lookups']} consecutive runs"
+    try:
+        since = datetime.fromisoformat(str(p.get("submitted_at")))
+    except (TypeError, ValueError):
+        return None
+    hours = (datetime.now(timezone.utc) - since).total_seconds() / 3600.0
+    if hours >= PENDING_ORDER_ESCALATE_HOURS:
+        return f"order still working after {hours:.0f} hours"
+    return None
+
 
 
 def _poll_fill_price(account_id: str, order_id: str, fallback_price: float) -> tuple[float, float]:
@@ -237,12 +278,25 @@ class Trader:
             discord.notify_buy(symbol, fill_price, usd_amount, sl, tp)
 
     # ── SELL ───────────────────────────────────────────────────────────────────
+    # Round 3 (2026-12-23): sell only the bot's recorded quantity, never the
+    # owner's crypto in the same account.
+    # Round 3b (reviewer N2): an order whose outcome is unknown (lost answer,
+    # still working after polling) is recorded in pending_sell BEFORE the POST
+    # and is never resent; every run looks it up instead. Only Public's order
+    # status books a sale. After PENDING_LOOKUP_FAILURES_ESCALATE runs without
+    # Public finding it, or PENDING_ORDER_ESCALATE_HOURS, a person is alerted.
+    def has_pending_sell(self, symbol: str) -> bool:
+        return bool((self.positions.get(symbol) or {}).get("pending_sell"))
+
     def sell(self, symbol: str, price: float, reason: str = "signal") -> None:
         if symbol not in self.positions:
             log_error(f"[trader] sell called for {symbol} but no open position", self.run_id)
             return
 
-        pos           = self.positions[symbol]
+        pos = self.positions[symbol]
+        if pos.get("pending_sell"):
+            self.resolve_pending_sell(symbol, price)
+            return
         entry_price   = pos["entry"]
         usd_amount    = pos["usd_amount"]
         size_estimate = pos.get("size_estimate", 0)
@@ -253,125 +307,110 @@ class Trader:
                 f"[trader] {symbol} size_estimate was 0 — recalculated as {size_estimate:.8f} from entry",
                 self.run_id,
             )
+            pos["size_estimate"] = size_estimate
 
-        fill_price = price
-        order_id: str | None = None  # captured from API response, saved to Supabase
-
-        recorded_qty = size_estimate  # what the bot's own record says it bought
         if self._dry_run:
             log(f"[DRY RUN] Would SELL {symbol} qty={size_estimate:.8f}", self.run_id)
-        else:
-            # Round 3 (2026-12-23): sell only what the bot bought. Public
-            # reports one holding for the whole account, which can include
-            # crypto the owner bought by hand; selling that figure sold the
-            # owner's crypto too. The sale is the smaller of the bot's record
-            # and the account's holding. Holding unknown -> no sale this run.
-            try:
-                real_qty = get_crypto_position_quantity(self._get_account_id(), symbol)
-            except Exception as e:
-                real_qty = None
-                log_warn(f"[trader] Portfolio quantity check failed: {e}", self.run_id)
-            if real_qty is None or real_qty <= 0:
-                msg = (f"Could not confirm the account holds {symbol}; not selling. "
-                       f"Bot record: {recorded_qty:.8f}. A person should check Public.")
-                log_error(f"[trader] SELL {symbol} refused — {msg}", self.run_id)
-                discord.notify_error(f"SELL {symbol}", msg)
-                return
-            size_estimate = min(recorded_qty, real_qty)
-            if real_qty > recorded_qty * 1.0001:
-                log_warn(
-                    f"[trader] {symbol} account holds {real_qty:.8f}, bot record "
-                    f"{recorded_qty:.8f} — selling only the bot's {size_estimate:.8f}",
-                    self.run_id,
-                )
-            remaining = None
-            filled_qty = 0.0
-            try:
-                result   = place_order_sell(self._get_account_id(), symbol, size_estimate)
-                order_id = result.get("orderId") or result.get("_clientOrderId")
+            self._book_sell(symbol, price, size_estimate, None, reason, 0.0)
+            return
 
-                if order_id:
-                    raw_fill, filled_qty = _poll_fill_price(self._get_account_id(), order_id, price)
-                    if raw_fill > 0:
-                        fill_price = raw_fill
-                        if fill_price != price:
-                            log(
-                                f"[trader] SELL {symbol} fill price {fill_price:.2f} (quote was {price:.2f})",
-                                self.run_id,
-                            )
-                    else:
-                        log_warn(
-                            f"[trader] SELL {symbol} fill price from API was invalid ({raw_fill:.2f}) "
-                            f"— using quote price {price:.2f}",
-                            self.run_id,
-                        )
-                        fill_price = price
+        recorded_qty = size_estimate
+        try:
+            real_qty = get_crypto_position_quantity(self._get_account_id(), symbol)
+        except Exception as e:
+            real_qty = None
+            log_warn(f"[trader] Portfolio quantity check failed: {e}", self.run_id)
+        if real_qty is None or real_qty <= 0:
+            msg = (f"Could not confirm the account holds {symbol}; not selling. "
+                   f"Bot record: {recorded_qty:.8f}. A person should check Public.")
+            log_error(f"[trader] SELL {symbol} refused — {msg}", self.run_id)
+            discord.notify_error(f"SELL {symbol}", msg)
+            return
+        qty = min(recorded_qty, real_qty)
+        if real_qty > recorded_qty * 1.0001:
+            log_warn(
+                f"[trader] {symbol} account holds {real_qty:.8f}, bot record "
+                f"{recorded_qty:.8f} — selling only the bot's {qty:.8f}",
+                self.run_id,
+            )
 
-                try:
-                    remaining = get_crypto_position_quantity(self._get_account_id(), symbol)
-                except Exception as e:
-                    remaining = None
-                    log_warn(
-                        f"[trader] SELL {symbol} post-trade quantity check failed: {e}",
-                        self.run_id,
-                    )
-
-            except Exception as e:
-                log_error(f"[trader] SELL {symbol} failed: {e}", self.run_id)
+        order_id = str(uuid.uuid4())
+        pos["pending_sell"] = {
+            "order_id": order_id, "qty": qty, "held_at_submit": real_qty,
+            "reason": reason, "submitted_at": _utcnow_iso(), "lookups": 0,
+        }
+        try:
+            place_order_sell(self._get_account_id(), symbol, qty, client_order_id=order_id)
+        except Exception as e:
+            if _definite_refusal(e):
+                pos.pop("pending_sell", None)
+                log_error(f"[trader] SELL {symbol} refused by Public: {e}", self.run_id)
                 discord.notify_error(f"SELL {symbol}", str(e))
                 return
+            log_warn(
+                f"[trader] SELL {symbol} order {order_id}: answer lost ({e}); "
+                f"looking it up, not resending",
+                self.run_id,
+            )
+        self.resolve_pending_sell(symbol, price, polls=FILL_POLL_ATTEMPTS)
 
-        # ─── Partial fill handling (C2, round 3) ──────────────────────────────
-        # Sold quantity: Public's filled quantity; else the drop in the
-        # account's holding; else (both unknown) the legacy assumption that
-        # the order filled. Compared with the bot's record, not the account,
-        # so the owner's crypto never looks like an unsold remainder.
-        partial_fill = False
-        if not self._dry_run:
-            requested = size_estimate
-            if filled_qty and filled_qty > 0:
-                sold_qty = min(filled_qty, requested)
-            elif remaining is not None:
-                sold_qty = max(0.0, min(requested, real_qty - remaining))
+    def resolve_pending_sell(self, symbol: str, price: float, polls: int = 1) -> None:
+        pos = self.positions.get(symbol) or {}
+        p = pos.get("pending_sell")
+        if not p:
+            return
+        order = None
+        status = ""
+        for attempt in range(max(1, polls)):
+            try:
+                order = get_order(self._get_account_id(), p["order_id"])
+            except Exception as e:
+                order = None
+                log_warn(f"[trader] order {p['order_id']} lookup failed: {e}", self.run_id)
+            status = str((order or {}).get("status") or "").upper()
+            if status in _TERMINAL:
+                break
+            if attempt < polls - 1:
+                time.sleep(FILL_POLL_DELAY)
+        if status not in _TERMINAL:
+            p["lookups"] = 0 if status else int(p.get("lookups") or 0) + 1
+            why = _pending_stuck(p)
+            msg = (f"SELL {symbol} order {p['order_id']} status={status or 'NOT FOUND'}; "
+                   f"waiting, not resent")
+            if why:
+                log_error(f"[trader] {msg}: {why}. A person must check it at Public.", self.run_id)
+                discord.notify_error(f"SELL {symbol} STUCK", f"{msg}: {why}.")
             else:
-                sold_qty = requested
-            if sold_qty <= 0:
-                log_warn(
-                    f"[trader] SELL {symbol} appears to have filled 0 "
-                    f"(requested={requested:.8f}) — leaving position intact",
-                    self.run_id,
-                )
-                discord.notify_error(
-                    f"SELL {symbol}",
-                    f"Order returned but no fill detected (requested {requested:.8f}).",
-                )
-                return
-            residual = recorded_qty - sold_qty
-            # The bot cannot still own more than the account still holds (a
-            # record that was an estimate can be slightly high).
-            if remaining is not None:
-                residual = min(residual, remaining)
-            elif sold_qty >= real_qty * (1 - 1e-6):
-                residual = 0.0
-            if residual > max(1e-8, recorded_qty * 1e-6):
-                partial_fill = True
-                remaining = residual
-                log_warn(
-                    f"[trader] SELL {symbol} partial: sold {sold_qty:.8f}, bot still owns "
-                    f"{residual:.8f} by its record — keeping position open with reduced size",
-                    self.run_id,
-                )
-            size_estimate = sold_qty  # PnL only on what actually filled
+                log_warn(f"[trader] {msg}", self.run_id)
+            return
+        pos.pop("pending_sell", None)
+        filled = _num((order or {}).get("filledQuantity"))
+        if status == "FILLED" and filled <= 0:
+            filled = float(p.get("qty") or 0)
+        if filled <= 0:
+            log_warn(f"[trader] SELL {symbol} order {p['order_id']} ended {status}; nothing sold",
+                     self.run_id)
+            discord.notify_error(f"SELL {symbol}", f"Order ended {status} with no fill.")
+            return
+        avg = _num((order or {}).get("averagePrice"))
+        fill_price = avg if avg > 0 else price
+        recorded = float(pos.get("size_estimate") or 0)
+        sold = min(filled, recorded)
+        residual = recorded - sold
+        held = float(p.get("held_at_submit") or 0)
+        if residual <= max(1e-8, recorded * 1e-6) or (held > 0 and filled >= held * (1 - 1e-6)):
+            residual = 0.0  # nothing left, or the record was an estimate a touch high
+        self._book_sell(symbol, fill_price, sold, p["order_id"], p.get("reason") or "exit", residual)
 
+    def _book_sell(self, symbol: str, fill_price: float, sold: float, order_id,
+                   reason: str, residual: float) -> None:
+        pos = self.positions[symbol]
+        entry_price = pos["entry"]
+        partial_fill = residual > 0
         # P&L from actual quantities, then subtract round-trip fees.
         # Public charges per-order (BUY + SELL = 2 × fee). DRY_RUN trades
         # incur no real fees so we leave gross P&L alone in that mode.
-        # On a partial fill we still pay both fees: the BUY happened in full
-        # at entry, and the SELL leg is one (incomplete) order.
-        gross_proceeds = fill_price  * size_estimate
-        gross_cost     = entry_price * size_estimate
-        gross_pnl      = gross_proceeds - gross_cost
-
+        gross_pnl = (fill_price - entry_price) * sold
         if self._dry_run:
             fees = 0.0
             pnl  = gross_pnl
@@ -381,42 +420,33 @@ class Trader:
 
         mode = "DRY RUN " if self._dry_run else ""
         log(
-            f"{mode}SELL {symbol} | fill={fill_price:.2f} | qty={size_estimate:.8f} | "
+            f"{mode}SELL {symbol} | fill={fill_price:.2f} | qty={sold:.8f} | "
             f"gross={gross_pnl:+.4f} fees=${fees:.2f} net={pnl:+.4f} | reason={reason}"
             f"{' (PARTIAL)' if partial_fill else ''}",
             self.run_id,
         )
-
         full_reason = f"DRY_RUN/{reason}" if self._dry_run else reason
         if partial_fill:
             full_reason = f"{full_reason}/partial"
-        supabase_logger.log_trade(symbol, "SELL", fill_price, size_estimate, pnl, full_reason, self.run_id, order_id=order_id)
+        supabase_logger.log_trade(symbol, "SELL", fill_price, sold, pnl, full_reason, self.run_id, order_id=order_id)
 
         # Capital reflects only realised PnL (regardless of partial vs full).
         self.state["capital"] = self.state.get("capital", 0.0) + pnl
 
         if partial_fill:
-            # Keep the position with the residual size so the next cycle can
-            # close it. Don't record a win/loss yet (the trade isn't over),
-            # don't record an exit (cooldown shouldn't start), don't send a
-            # buy/sell notification — log + Supabase row are enough audit
-            # until the position is fully unwound.
-            self.positions[symbol]["size_estimate"] = remaining
-            self.positions[symbol]["usd_amount"]    = remaining * entry_price
+            # Keep the position with the bot's remaining size so a later exit
+            # can close it; no win/loss, exit or notification yet.
+            pos["size_estimate"] = residual
+            pos["usd_amount"]    = residual * entry_price
             return
 
-        # Full fill path — original behavior.
         if pnl >= 0:
             record_win(self.state, symbol)
         else:
             record_loss(self.state, symbol)
-
-        # Mark cooldown — block re-entry for COOLDOWN_CANDLES
         record_exit(self.state, symbol)
-
         if not self._dry_run:
             discord.notify_sell(symbol, fill_price, pnl, reason)
-
         del self.positions[symbol]
 
     def check_exit(self, symbol: str, price: float) -> str | None:
