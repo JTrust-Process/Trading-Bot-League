@@ -730,10 +730,31 @@ def run_cycle() -> str:
     print(f"[etf] league run_id={run_id}")
 
     try:
+        if s.get("ledger_unavailable"):
+            # Review F6, 2026-12-23: never trade on a failed ledger read.
+            print("[etf] bot_positions unreadable; no trading this cycle")
+            league.log_event(
+                "LEDGER_READ_FAILED",
+                message="open positions could not be read; cycle stopped before trading",
+                run_id=run_id,
+            )
+            final_status = "failed"
+            error_count += 1
+            return final_status
+
         if mode == "live":
             # Resolve orders an earlier cycle left working before deciding
             # anything new (review F2, 2026-12-23).
             unresolved = _reconcile_pending_orders(run_id)
+            if unresolved is None:
+                league.log_event(
+                    "LEDGER_READ_FAILED",
+                    message="open positions could not be read for order reconciliation",
+                    run_id=run_id,
+                )
+                final_status = "failed"
+                error_count += 1
+                return final_status
             if unresolved:
                 print(f"[etf] {unresolved} order(s) still pending; no new orders this cycle")
                 league.log_event(
@@ -747,6 +768,15 @@ def run_cycle() -> str:
             # Reconciliation may have closed or filled rows: re-derive the
             # held set from the ledger rather than the pre-reconcile read.
             s = bot_state.load_state(default_capital=PAPER_CAPITAL_DEFAULT)
+            if s.get("ledger_unavailable"):
+                league.log_event(
+                    "LEDGER_READ_FAILED",
+                    message="open positions could not be re-read after reconciliation",
+                    run_id=run_id,
+                )
+                final_status = "failed"
+                error_count += 1
+                return final_status
 
         spy_bars = get_public_bars("SPY", period=BARS_PERIOD)
         if not spy_bars:
