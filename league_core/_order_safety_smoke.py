@@ -273,6 +273,78 @@ def test_trade_count() -> None:
             os.environ.pop(k, None)
 
 
+def test_etf_cycle() -> None:
+    """run_cycle end to end with fakes: refused exits halt the rebalance and
+    the run is not a success (F3); an unreadable ledger stops it (F6)."""
+    from bots.etf_rotation_v1 import main as M
+    from bots.etf_rotation_v1 import state as S
+    px = {"SPY": 600.0, "QQQ": 520.0, "VTI": 300.0, "SCHD": 27.0, "SGOV": 100.0}
+
+    def bars(sym, period=None):  # SPY below its average -> RISK_OFF -> SGOV
+        return [{"close": (px[sym] * 1.1 if (sym == "SPY" and i < 50) else px[sym])} for i in range(60)]
+
+    def setup(refuse: bool, ledger_ok: bool = True, mode: str = "live"):
+        f = FakeLeague(); f.ledger_ok = ledger_ok
+        for sym in ("SPY", "QQQ", "VTI", "SCHD"):
+            q = 249.0 / px[sym]
+            f.positions[sym] = {"quantity": q, "entry_price": px[sym], "amount_usd": 249.0,
+                                "is_paper": False, "metadata": {}}
+        runs: list = []
+        f.get_bot_mode = lambda bot_id=None: mode
+        f.start_run = lambda *a, **k: "run-1"
+        f.end_run = lambda **kw: runs.append(kw)
+        f.get_max_order_usd = lambda bot_id=None: 110.0
+        M_ = _etf(f, held=10_000.0)
+        S.league = f
+        M_.get_public_bars = bars
+        calls: list = []
+        orders: dict = {}
+
+        def preflight(action, symbol, amount_usd, context=None, **kw):
+            calls.append((action, symbol))
+            return (False, "kill_switch_global") if refuse else (True, "ok")
+        M_.risk = types.SimpleNamespace(preflight=preflight)
+
+        def sell(sym, qty):
+            orders["s-" + sym] = {"status": "FILLED", "filledQuantity": str(qty), "averagePrice": str(px[sym])}
+            return {"ok": True, "order_id": "s-" + sym, "response": {}}
+
+        def buy(sym, dollars):
+            orders["b-" + sym] = {"status": "FILLED", "filledQuantity": str(round(dollars / px[sym], 5)),
+                                  "averagePrice": str(px[sym])}
+            return {"ok": True, "order_id": "b-" + sym, "response": {}}
+        M_.equities.place_market_sell = sell
+        M_.equities.place_market_buy = buy
+        M_.equities.get_order_outcome = lambda oid: M_.equities.classify_order(orders.get(oid))
+        return M_, f, runs, calls
+
+    orig = S.league
+    try:
+        M_, f, runs, calls = setup(refuse=True)
+        st = M_.run_cycle()
+        check("all exits refused: run is failed, not success", st == "failed" and runs and runs[-1]["status"] == "failed", f"{st} {runs}")
+        check("all exits refused: no BUY attempted (SGOV not opened)", not any(a == "BUY" for a, _ in calls), str(calls))
+        check("all exits refused: REBALANCE_HALTED logged", "REBALANCE_HALTED" in f.events)
+
+        M_, f, runs, calls = setup(refuse=False)
+        st = M_.run_cycle()
+        check("all exits fill: success, old basket closed, SGOV opened",
+              st == "success" and set(f.positions) == {"SGOV"} and len(f.closed) == 4, f"{st} {sorted(f.positions)}")
+
+        M_, f, runs, calls = setup(refuse=False, ledger_ok=False)
+        st = M_.run_cycle()
+        check("unreadable ledger: failed, no order attempted, LEDGER_READ_FAILED",
+              st == "failed" and not calls and "LEDGER_READ_FAILED" in f.events, f"{st} {calls}")
+
+        M_, f, runs, calls = setup(refuse=False, ledger_ok=False, mode="paper")
+        st = M_.run_cycle()
+        check("unreadable ledger in paper mode: failed, nothing booked",
+              st == "failed" and not f.trades and set(f.positions) == {"SPY", "QQQ", "VTI", "SCHD"},
+              f"{st} {f.trades[:1]}")
+    finally:
+        S.league = orig
+
+
 def main() -> int:
     print("=" * 64)
     print("order outcome / exit guard / trade count — smoke tests")
@@ -280,7 +352,8 @@ def main() -> int:
     for k in list(os.environ):
         if k.startswith(("LEAGUE_", "PUBLIC_SECRET", "PUBLIC_ACCOUNT")):
             os.environ.pop(k, None)
-    for fn in (test_classify, test_etf_outcomes, test_etf_exit_guard, test_etf_ledger_read, test_trade_count):
+    for fn in (test_classify, test_etf_outcomes, test_etf_exit_guard, test_etf_ledger_read, test_trade_count,
+               test_etf_cycle):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
