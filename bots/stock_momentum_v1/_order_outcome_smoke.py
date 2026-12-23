@@ -584,6 +584,24 @@ def main() -> int:
     check("live row is owned", bot.bot_owned_quantity("SCHD", {}) == ("ok", 0.2))
     bot.read_open_position_row = real_read
     src = open(bot.__file__).read()
+    # Round 3d: with a mirror configured, the pre-send record must reach it.
+    sent = []
+    bot.requests.post = lambda *a, **k: sent.append(1)
+    real_mirror, real_sb, real_file = bot._save_state_mirror, bot.supabase, bot.STATE_FILE
+    bot.STATE_FILE = os.path.join(tempfile.mkdtemp(), "state.json")
+    bot.supabase = object()
+    bot._save_state_mirror = lambda st: False
+    st8 = {"symbols": {"MSFT": {}}}
+    bot.presubmit_hooks(cl, st8)
+    try:
+        cl._submit_order("A", {"orderId": "m1", "quantity": "0.01"}, "SELL", "MSFT"); raised = False
+    except RuntimeError:
+        raised = True
+    check("3d mirror not written (file only, lost on restart): nothing sent",
+          raised and not sent and "pending_order" not in st8["symbols"]["MSFT"])
+    bot._save_state_mirror, bot.supabase, bot.STATE_FILE = real_mirror, real_sb, real_file
+    cl.on_submit = cl.on_refused = None
+    bot.requests.post = real_post
     check("live BUY books Public's filled quantity even without a price (no dollars/price estimate)",
           'if fill["qty"]:\n' in src and 'dry_run:{signal_type}' in src)
 

@@ -878,6 +878,9 @@ def _merge_file_pending_orders(state: Dict[str, Any]) -> None:
             print_status("STATE_PENDING_FROM_FILE", f"{sym} order={fp.get('order_id')}")
 
 
+_LAST_SAVE: Dict[str, bool] = {"mirror": False}
+
+
 def save_state(state: Dict[str, Any]) -> bool:
     """
     Persist state to BOTH the local file (handy for local dev) AND Supabase
@@ -909,6 +912,7 @@ def save_state(state: Dict[str, Any]) -> bool:
 
     try:
         mirror_ok = _save_state_mirror(state) and mirror_ok
+        _LAST_SAVE["mirror"] = bool(mirror_ok)
     finally:
         pending = [sym for sym, ss in (state.get("symbols") or {}).items()
                    if isinstance(ss, dict) and isinstance(ss.get("pending_order"), dict)]
@@ -1792,7 +1796,14 @@ def presubmit_hooks(client: "PublicClient", state: Dict[str, Any]) -> None:
             "submitted_at": utcnow().isoformat(), "cooldown_days": None,
             "lookup_failures": 0,
         }
-        if not save_state(state):
+        _LAST_SAVE["mirror"] = False
+        saved = save_state(state)
+        if saved and supabase is not None and not _LAST_SAVE["mirror"]:
+            # Round 3d: on Fly the local file is lost when the machine
+            # restarts and the restarted run reads the bot_state mirror, so
+            # the pre-send record must reach the mirror whenever there is one.
+            saved = False
+        if not saved:
             ss.pop("pending_order", None)
             raise RuntimeError(f"{side} {sym}: order record could not be saved; not sent")
 
