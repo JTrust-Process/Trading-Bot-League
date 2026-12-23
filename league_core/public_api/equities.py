@@ -773,6 +773,11 @@ def classify_order(data: Any) -> dict[str, Any]:
         avg = _extract_fill_price(d) if filled > 0 else None
         if avg is not None and not math.isfinite(avg):
             avg = None
+    if status == "FILLED" and filled <= 0:
+        # Public says FILLED but gives no quantity at all: we cannot book
+        # it, and must not treat it as unfilled (a retry would sell twice).
+        # Keep it pending so reconciliation keeps asking and it stays visible.
+        terminal = False
     if status == "FILLED" and filled > 0:
         outcome = OUTCOME_FILLED
     elif filled > 0:

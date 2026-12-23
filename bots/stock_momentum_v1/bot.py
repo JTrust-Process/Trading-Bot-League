@@ -1525,6 +1525,8 @@ def classify_order(data: Any) -> Dict[str, Any]:
                 avg = p
                 break
     terminal = status in ORDER_TERMINAL_STATUSES
+    if status == "FILLED" and filled <= 0:
+        terminal = False  # FILLED with no quantity: never treat as unfilled
     if status == "FILLED" and filled > 0:
         outcome = "filled"
     elif filled > 0:

@@ -1,0 +1,160 @@
+"""
+bots/stock_momentum_v1/_order_outcome_smoke.py — the stock bot books exits
+and entries only from Public's order outcome (added 2026-12-23, independent
+review F2, F9).
+
+Hermetic: no network, no credentials. Broker, Supabase and monitor calls are
+replaced by in-memory fakes.
+
+Covers:
+  * classify_order agrees with league_core.public_api.equities.classify_order
+  * confirm_sell: FILLED proceeds; REJECTED books nothing; PARTIALLY_FILLED
+    books the filled part only and records the working order; dry run is
+    unchanged
+  * reconcile_pending_orders: a working SELL that later FILLS is booked once
+    and the position closed; one that is CANCELLED is cleared for a retry;
+    one still working is reported and kept
+
+Run:  python -B -m bots.stock_momentum_v1._order_outcome_smoke
+CI sets SMOKE_STRICT=1: then a failed `import bot` is a hard fail, not a skip.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import types
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+for p in (_HERE, _ROOT):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+_PASS = 0
+_FAIL = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    global _PASS, _FAIL
+    if cond:
+        _PASS += 1
+        print(f"  PASS  {name}")
+    else:
+        _FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+MATRIX = [
+    {"status": "FILLED", "filledQuantity": "0.5", "averagePrice": "100"},
+    {"status": "FILLED", "quantity": "0.3", "averagePrice": "10"},
+    {"status": "FILLED"},
+    {"status": "REJECTED", "rejectReason": "x"},
+    {"status": "CANCELLED", "filledQuantity": "0.2", "averagePrice": "5"},
+    {"status": "PARTIALLY_FILLED", "filledQuantity": "0.1", "averagePrice": "9"},
+    {"status": "NEW"},
+    {"status": "EXPIRED"},
+    {"status": "FILLED", "filledQuantity": "nan"},
+    {"status": "FILLED", "filledQuantity": "1", "averagePrice": "inf"},
+    None, [], "x",
+]
+
+
+class FakeClient:
+    def __init__(self, outcomes, dry_run=False):
+        self.outcomes = outcomes  # order_id -> body
+        self.dry_run = dry_run
+
+    def get_order_outcome(self, order_id):
+        import bot
+        return bot.classify_order(self.outcomes.get(order_id))
+
+
+def main() -> int:
+    print("=" * 64)
+    print("stock_momentum_v1 — order outcome booking")
+    print("=" * 64)
+    strict = os.getenv("SMOKE_STRICT", "0").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        import bot
+        from league_core.public_api import equities as EQ
+    except Exception as e:  # noqa: BLE001
+        if strict:
+            print(f"  FAIL  SMOKE_STRICT=1 and the bot could not be imported: {e!r}")
+            return 1
+        print(f"  SKIP  bot.py not importable here ({e!r}); set SMOKE_STRICT=1 in CI")
+        return 0
+
+    for body in MATRIX:
+        a, b = bot.classify_order(body), EQ.classify_order(body)
+        keys = ("outcome", "status", "filled_quantity", "average_price", "terminal")
+        check(f"classify parity {body!r:.50}", all(a[k] == b[k] for k in keys), f"{a} vs {b}")
+
+    booked: list = []
+    closed: list = []
+    opened: list = []
+    bot.log_trade = lambda **kw: booked.append(kw)
+    bot.close_position = lambda *a, **kw: closed.append(a)
+    bot.upsert_open_position = lambda *a, **kw: opened.append(a)
+    bot.monitor = types.SimpleNamespace(log_event=lambda *a, **k: None, log_error=lambda *a, **k: None,
+                                        trade_count=0, error_count=0)
+    log = os.path.join(tempfile.mkdtemp(), "x.csv")
+
+    c = FakeClient({"f": {"status": "FILLED", "filledQuantity": "0.01118", "averagePrice": "480"}})
+    ss: dict = {}
+    got = bot.confirm_sell(c, {"orderId": "f"}, "MSFT", 0.01118, "dynamic_sl", log, ss, entry_price=500.0)
+    check("FILLED sell proceeds with Public's quantity and price",
+          got == {"qty": 0.01118, "price": 480.0} and not booked and "pending_order" not in ss)
+
+    c = FakeClient({"r": {"status": "REJECTED"}})
+    ss = {}
+    got = bot.confirm_sell(c, {"orderId": "r"}, "MSFT", 0.01118, "dynamic_sl", log, ss, entry_price=500.0)
+    check("REJECTED sell: None, nothing booked, nothing pending", got is None and not booked and "pending_order" not in ss)
+
+    c = FakeClient({"p": {"status": "PARTIALLY_FILLED", "filledQuantity": "0.005", "averagePrice": "480"}})
+    ss = {"entry_price": 500.0}
+    got = bot.confirm_sell(c, {"orderId": "p"}, "MSFT", 0.01118, "dynamic_sl", log, ss, entry_price=500.0)
+    check("PARTIAL sell: None, filled part booked once, order recorded as working",
+          got is None and len(booked) == 1 and abs(booked[0]["amount_usd"] - 2.4) < 1e-9
+          and ss.get("pending_order", {}).get("order_id") == "p" and ss["entry_price"] == 500.0)
+
+    c.dry_run = True
+    got = bot.confirm_sell(c, {"orderId": "d"}, "MSFT", 0.01, "dynamic_sl", log, {}, entry_price=500.0)
+    check("dry run unchanged: proceeds with the requested quantity", got == {"qty": 0.01, "price": None})
+
+    # Reconcile: the partial completes.
+    booked.clear()
+    state = {"symbols": {"MSFT": ss}}
+    c = FakeClient({"p": {"status": "FILLED", "filledQuantity": "0.01118", "averagePrice": "482"}})
+    left = bot.reconcile_pending_orders(c, state, log)
+    check("working SELL that FILLED later: booked the remainder once, closed, state cleared",
+          left == 0 and len(booked) == 1 and abs(booked[0]["amount_usd"] - (0.01118 - 0.005) * 482) < 1e-9
+          and closed and "pending_order" not in ss and "entry_price" not in ss)
+
+    # Reconcile: still working, then cancelled.
+    booked.clear(); closed.clear()
+    ss2 = {"pending_order": {"order_id": "w", "side": "SELL", "qty": 0.01, "strategy": "dynamic_sl",
+                             "filled_booked": 0.0, "entry_price": 500.0}}
+    state = {"symbols": {"AAPL": ss2}}
+    c = FakeClient({"w": {"status": "NEW"}})
+    check("still-working order is kept and reported", bot.reconcile_pending_orders(c, state, log) == 1
+          and "pending_order" in ss2 and not booked)
+    c = FakeClient({"w": {"status": "CANCELLED"}})
+    check("cancelled order is cleared for a retry, nothing booked",
+          bot.reconcile_pending_orders(c, state, log) == 0 and "pending_order" not in ss2 and not booked and not closed)
+
+    # Reconcile: a working BUY that fills opens the position at Public's price.
+    ss3 = {"pending_order": {"order_id": "b", "side": "BUY", "amount": 10.0, "strategy": "momentum",
+                             "filled_booked": 0.0, "entry_price": None}}
+    state = {"symbols": {"NVDA": ss3}}
+    c = FakeClient({"b": {"status": "FILLED", "filledQuantity": "0.05", "averagePrice": "200"}})
+    check("working BUY that FILLED later: booked, position opened, entry state set",
+          bot.reconcile_pending_orders(c, state, log) == 0 and opened and ss3.get("entry_price") == 200.0
+          and booked and booked[-1]["side"] == "BUY")
+
+    print(f"\n{_PASS} passed, {_FAIL} failed")
+    return 0 if _FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
