@@ -222,6 +222,17 @@ jobs:
       - name: Smoke — dormant Public payload builders
         run: python -m league_core._public_payload_builders_smoke
 
+      # 2026-12-23 (review F2/F3/F5/F6/F9). Orders are booked only from
+      # Public's order outcome, live ETF exits are guarded, a failed ledger
+      # read stops the ETF cycle, and the trade-count gate fails closed.
+      - name: Smoke — order outcome, exit guard, trade count
+        run: python -m league_core._order_safety_smoke
+
+      - name: Smoke — stock order outcome booking
+        env:
+          SMOKE_STRICT: "1"
+        run: python -m bots.stock_momentum_v1._order_outcome_smoke
+
       # Read-only scoreboard. Tests the pure aggregation helpers only —
       # no Supabase, no credentials. Also asserts structurally that the
       # script never calls requests.post/patch/put/delete, so "read-only"
