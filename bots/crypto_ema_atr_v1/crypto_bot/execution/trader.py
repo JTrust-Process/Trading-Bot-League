@@ -16,7 +16,7 @@ from crypto_bot.exchange.public_api import (
 from crypto_bot.logging import supabase_logger
 from crypto_bot.logging.logger import log, log_error, log_warn
 from crypto_bot.notifications import discord
-from crypto_bot.state.state import record_win, record_loss, record_exit, candle_index
+from crypto_bot.state.state import record_win, record_loss, record_exit, candle_index, save_state
 from crypto_bot.config.settings import (
     STOP_LOSS_PCT, TAKE_PROFIT_PCT, is_dry_run, get_min_buying_power_buffer,
     get_atr_sl_multiplier, get_atr_tp_multiplier, get_crypto_fee_per_order,
@@ -339,6 +339,17 @@ class Trader:
             "order_id": order_id, "qty": qty, "held_at_submit": real_qty,
             "reason": reason, "submitted_at": _utcnow_iso(), "lookups": 0,
         }
+        # Round 3c (reviewer P1): the pending order is saved BEFORE the POST,
+        # so a process that dies mid-sale cannot send it again on the next
+        # run. If the local state file cannot be written, nothing is sent.
+        try:
+            save_state(self.state)
+        except Exception as e:
+            pos.pop("pending_sell", None)
+            msg = f"could not save the order record before sending ({e}); not selling"
+            log_error(f"[trader] SELL {symbol} refused — {msg}", self.run_id)
+            discord.notify_error(f"SELL {symbol}", msg)
+            return
         try:
             place_order_sell(self._get_account_id(), symbol, qty, client_order_id=order_id)
         except Exception as e:

@@ -461,6 +461,58 @@ def main() -> int:
     got = cl._submit_order("A", pay, "SELL", "MSFT")
     check("submission 200: normal result", got == {"orderId": "u1", "response": {"orderId": "u1"}}, str(got))
     bot.requests.post = real_post
+    # Round 3c (P1): each live order is saved as pending BEFORE the POST.
+    import copy as _copy
+    saved_states: list = []
+    real_save = bot.save_state
+    bot.save_state = lambda st: (saved_states.append(_copy.deepcopy(st)), True)[1]
+    st7 = {"symbols": {"MSFT": {"entry_price": 500.0}}}
+    bot.presubmit_hooks(cl, st7)
+    seen_before_post = []
+    def _post_then_die(*a, **k):
+        seen_before_post.append(
+            ((saved_states[-1]["symbols"].get("MSFT") or {}).get("pending_order") or {}).get("order_id"))
+        raise SystemExit("process killed after the POST")
+    bot.requests.post = _post_then_die
+    try:
+        cl._submit_order("A", {"orderId": "k1", "quantity": "0.01118"}, "SELL", "MSFT")
+    except SystemExit:
+        pass
+    check("P1 pending order saved before the POST", seen_before_post == ["k1"], str(seen_before_post))
+    booked.clear(); closed.clear()
+    restarted = _copy.deepcopy(saved_states[-1])
+    left = bot.reconcile_pending_orders(
+        FakeClient({"k1": {"status": "FILLED", "filledQuantity": "0.01118", "averagePrice": "480"}}),
+        restarted, log)
+    check("P1 after a restart mid-sale: the order is looked up and booked once (no resend)",
+          left == 0 and len(booked) == 1 and len(closed) == 1
+          and "pending_order" not in restarted["symbols"]["MSFT"], f"{booked} {closed}")
+    posts = []
+    bot.requests.post = lambda *a, **k: posts.append(1)
+    bot.save_state = lambda st: False
+    try:
+        cl._submit_order("A", {"orderId": "k2", "quantity": "0.01"}, "SELL", "MSFT"); raised = False
+    except RuntimeError:
+        raised = True
+    check("P1 state cannot be saved: nothing sent", raised and posts == []
+          and "pending_order" not in st7["symbols"]["MSFT"], str(st7))
+    bot.save_state = lambda st: True
+    bot.requests.post = lambda *a, **k: _resp(400, {"m": "x"})
+    try:
+        cl._submit_order("A", {"orderId": "k3", "quantity": "0.01"}, "SELL", "MSFT")
+    except Exception:
+        pass
+    check("P1 definite refusal drops the saved record", "pending_order" not in st7["symbols"]["MSFT"])
+    bot.requests.post = lambda *a, **k: _resp(200, {"orderId": "k4"})
+    cl._submit_order("A", {"orderId": "k4", "quantity": "0.01"}, "SELL", "MSFT")
+    got = bot.confirm_sell(FakeClient({"k4": {"status": "FILLED", "filledQuantity": "0.01", "averagePrice": "480"}}),
+                           {"orderId": "k4"}, "MSFT", 0.01, "dynamic_sl", log, st7["symbols"]["MSFT"])
+    check("P1 filled at once: the saved record is cleared (no double booking next run)",
+          got and "pending_order" not in st7["symbols"]["MSFT"])
+    cl.on_submit = cl.on_refused = None
+    bot.save_state = real_save
+    bot.requests.post = real_post
+
     # The lost-answer order is then looked up, and Public not finding it yet
     # records it as working instead of resending next run.
     ss4: dict = {}

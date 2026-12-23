@@ -20,6 +20,7 @@ os.environ.setdefault("DRY_RUN", "0")
 
 _PASS = 0
 _FAIL = 0
+SAVED: list = []
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -87,6 +88,7 @@ def make(T, broker, recorded):
     T.get_order = broker.get
     T.time.sleep = lambda s: None
     T.get_order = broker.get
+    T.save_state = lambda st: SAVED.append(__import__("copy").deepcopy(st))
     tr = T.Trader({"positions": {"BTC": {"entry": 62000.0, "usd_amount": recorded * 62000.0,
                                          "size_estimate": recorded, "stop_loss": 61000.0,
                                          "take_profit": 66000.0}}, "capital": 0.0})
@@ -176,6 +178,42 @@ def main() -> int:
     check("never reached Public: not resent; STUCK alert after 3 failed lookups",
           b.sells == [] and tr.has_pending_sell("BTC") and "SELL BTC STUCK" in alerts,
           f"{alerts} {tr.positions['BTC'].get('pending_sell')}")
+
+    # Round 3c (P1): the pending SELL is saved before the POST. A process that
+    # dies right after the POST restarts from the saved state and looks the
+    # order up instead of selling again.
+    b = Broker(hold=0.012, mode="new")
+    tr = make(T, b, 0.004)
+    SAVED.clear()
+    real_get = b.get
+    def crash(*a, **k):
+        raise SystemExit("process killed after the POST")
+    T.get_order = crash
+    try:
+        tr.sell("BTC", 60000.0, "STOP_LOSS")
+    except SystemExit:
+        pass
+    T.get_order = real_get
+    check("pending SELL saved before the POST", bool(SAVED) and
+          SAVED[-1]["positions"]["BTC"].get("pending_sell", {}).get("order_id") in b.orders, str(SAVED[-1:]))
+    restarted = T.Trader(__import__("copy").deepcopy(SAVED[-1]))
+    restarted._dry_run = False
+    restarted._account_id = "SYNTH-ACCT"
+    for _ in range(2):
+        restarted.sell("BTC", 60000.0, "STOP_LOSS")
+    check("after a restart mid-sale: no second SELL", b.sells == [0.004], f"{b.sells}")
+    b.fill_working()
+    restarted.resolve_pending_sell("BTC", 60000.0)
+    check("after a restart mid-sale: booked once, owner's 0.008 kept",
+          "BTC" not in restarted.positions and abs(b.hold - 0.008) < 1e-12)
+    def bad_save(st):
+        raise OSError("disk full")
+    T.save_state = bad_save
+    b = Broker(hold=0.012)
+    tr = make(T, b, 0.004)
+    T.save_state = bad_save
+    tr.sell("BTC", 60000.0, "STOP_LOSS")
+    check("state cannot be saved: nothing sent, no pending", b.sells == [] and not tr.has_pending_sell("BTC"))
 
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1

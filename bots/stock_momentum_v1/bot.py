@@ -859,7 +859,7 @@ def _merge_file_pending_orders(state: Dict[str, Any]) -> None:
             print_status("STATE_PENDING_FROM_FILE", f"{sym} order={fp.get('order_id')}")
 
 
-def save_state(state: Dict[str, Any]) -> None:
+def save_state(state: Dict[str, Any]) -> bool:
     """
     Persist state to BOTH the local file (handy for local dev) AND Supabase
     (the only source that survives a fresh GHA runner). Failures on either
@@ -902,6 +902,7 @@ def save_state(state: Dict[str, Any]) -> None:
                                   severity="critical")
             except Exception:
                 pass
+    return file_ok or mirror_ok
 
 
 def _save_state_mirror(state: Dict[str, Any]) -> bool:
@@ -1133,6 +1134,12 @@ class PublicClient:
         self.auth = auth
         self.log_file = log_file
         self.dry_run = dry_run
+        # Round 3c (reviewer P1): set by run_live_cycle. on_submit(side, symbol,
+        # order_id, payload) records and SAVES the order as pending before the
+        # POST; it raises if it cannot, and then nothing is sent.
+        # on_refused(symbol, order_id) drops it after a definite 4xx refusal.
+        self.on_submit = None
+        self.on_refused = None
         self._account_id: Optional[str] = None
 
     def get_account_id(self) -> str:
@@ -1593,6 +1600,9 @@ class PublicClient:
         cannot find yet is recorded as working (never resent; it escalates
         after PENDING_LOOKUP_FAILURES_ESCALATE runs). Round 3, reviewer B4/B5."""
         order_id = str(payload["orderId"])
+        on_submit = getattr(self, "on_submit", None)
+        if on_submit is not None:
+            on_submit(side, symbol, order_id, payload)
         why = ""
         try:
             resp = requests.post(
@@ -1609,6 +1619,9 @@ class PublicClient:
             elif not resp.ok:
                 print_status("ORDER_RESPONSE_ERROR",
                              f"{side} {symbol} status={resp.status_code} body={resp.text[:500]}")
+                on_refused = getattr(self, "on_refused", None)
+                if on_refused is not None:
+                    on_refused(symbol, order_id)
                 resp.raise_for_status()
             else:
                 try:
@@ -1736,6 +1749,42 @@ def _pending_stuck(p: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _drop_presubmit(sstate: Dict[str, Any], order_id: str) -> None:
+    """Round 3c: the record saved before the POST is resolved here."""
+    p = sstate.get("pending_order")
+    if isinstance(p, dict) and str(p.get("order_id")) == str(order_id):
+        sstate.pop("pending_order", None)
+
+
+def presubmit_hooks(client: "PublicClient", state: Dict[str, Any]) -> None:
+    """Round 3c (reviewer P1): record each live order as pending and save
+    state BEFORE the POST. A run that dies after the POST leaves the order
+    in state, so the next run looks it up (reconcile_pending_orders)
+    instead of sending another. If neither state copy can be written,
+    nothing is sent (the caller's per-order error handling skips it)."""
+    def on_submit(side: str, sym: str, order_id: str, payload: Dict[str, Any]) -> None:
+        ss = sym_state(state, sym)
+        ss["pending_order"] = {
+            "order_id": order_id, "side": side,
+            "qty": _pos_finite(payload.get("quantity")) or None,
+            "amount": _pos_finite(payload.get("amount")) or None,
+            "strategy": "presubmit", "filled_booked": 0.0,
+            "entry_price": ss.get("entry_price"),
+            "submitted_at": utcnow().isoformat(), "cooldown_days": None,
+            "lookup_failures": 0,
+        }
+        if not save_state(state):
+            ss.pop("pending_order", None)
+            raise RuntimeError(f"{side} {sym}: order record could not be saved; not sent")
+
+    def on_refused(sym: str, order_id: str) -> None:
+        _drop_presubmit(sym_state(state, sym), order_id)
+        save_state(state)
+
+    client.on_submit = on_submit
+    client.on_refused = on_refused
+
+
 def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
                       qty: Optional[float], amount: Optional[float], strategy: str,
                       log_file: str, sstate: Dict[str, Any],
@@ -1746,6 +1795,8 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
     cooldown_days: set by the loss exits (daily_loss_limit, max_drawdown,
     dynamic_sl). It travels with a working order so the cooldown is applied
     when the order fills later, not only when it fills at once (re-check R2)."""
+    if o["terminal"]:
+        _drop_presubmit(sstate, order_id)
     filled = float(o["filled_quantity"] or 0.0)
     price = o["average_price"]
     booked = 0.0
@@ -1810,6 +1861,7 @@ def confirm_sell(client: "PublicClient", result: Dict[str, Any], sym: str, qty: 
     order_id = str(result.get("orderId") or "")
     o = client.get_order_outcome(order_id)
     if o["outcome"] == "filled":
+        _drop_presubmit(sstate, order_id)
         return {"qty": o["filled_quantity"], "price": o["average_price"]}
     _order_not_filled(o, order_id, sym, "SELL", qty, None, strategy, log_file,
                       sstate, entry_price, cooldown_days=cooldown_days)
@@ -1825,6 +1877,7 @@ def confirm_buy(client: "PublicClient", result: Dict[str, Any], sym: str,
     order_id = str(result.get("orderId") or "")
     o = client.get_order_outcome(order_id)
     if o["outcome"] == "filled":
+        _drop_presubmit(sstate, order_id)
         return {"qty": o["filled_quantity"], "price": o["average_price"]}
     _order_not_filled(o, order_id, sym, "BUY", None, amount_usd, strategy, log_file,
                       sstate, None)
@@ -2221,6 +2274,7 @@ def run_live_cycle(
     trades_today = count_trades_today(log_file)
 
     state = load_state()
+    presubmit_hooks(client, state)  # round 3c: save each order before sending
 
     # Resolve orders an earlier cycle left working BEFORE reading the
     # portfolio, so fills since then are booked first (review F2).
