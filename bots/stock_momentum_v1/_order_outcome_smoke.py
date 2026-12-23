@@ -152,6 +152,30 @@ def main() -> int:
           bot.reconcile_pending_orders(c, state, log) == 0 and opened and ss3.get("entry_price") == 200.0
           and booked and booked[-1]["side"] == "BUY")
 
+    # ── Independent re-check R2: a loss exit that fills late keeps the cooldown.
+    booked.clear(); closed.clear()
+    ss = {"entry_price": 500.0, "cooldown_until": ""}
+    c = FakeClient({"sl": {"status": "NEW"}})
+    got = bot.confirm_sell(c, {"orderId": "sl"}, "MSFT", 0.01118, "dynamic_sl", log, ss,
+                           entry_price=500.0, cooldown_days=3)
+    check("R2 stop-loss still working: no cooldown yet, cooldown carried with the order",
+          got is None and not ss.get("cooldown_until") and ss["pending_order"].get("cooldown_days") == 3)
+    c = FakeClient({"sl": {"status": "FILLED", "filledQuantity": "0.01118", "averagePrice": "480"}})
+    bot.reconcile_pending_orders(c, {"symbols": {"MSFT": ss}}, log)
+    check("R2 stop-loss filled next cycle: 3-day cooldown set, as for an immediate fill",
+          bool(ss.get("cooldown_until")) and bot.should_halt_symbol(ss) and closed, str(ss))
+    ss = {"entry_price": 500.0, "cooldown_until": ""}
+    c = FakeClient({"tp": {"status": "NEW"}})
+    bot.confirm_sell(c, {"orderId": "tp"}, "MSFT", 0.01118, "dynamic_tp", log, ss, entry_price=500.0)
+    c = FakeClient({"tp": {"status": "FILLED", "filledQuantity": "0.01118", "averagePrice": "520"}})
+    bot.reconcile_pending_orders(c, {"symbols": {"MSFT": ss}}, log)
+    check("R2 take-profit filled late: no cooldown (only loss exits start one)", not ss.get("cooldown_until"), str(ss))
+    ss = {"entry_price": 500.0, "cooldown_until": ""}
+    c = FakeClient({"pc": {"status": "CANCELLED", "filledQuantity": "0.005", "averagePrice": "480"}})
+    bot.confirm_sell(c, {"orderId": "pc"}, "MSFT", 0.01118, "max_drawdown", log, ss,
+                     entry_price=500.0, cooldown_days=3)
+    check("R2 loss exit partly filled then cancelled: cooldown set", bool(ss.get("cooldown_until")), str(ss))
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 

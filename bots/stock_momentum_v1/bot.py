@@ -1543,8 +1543,13 @@ def classify_order(data: Any) -> Dict[str, Any]:
 def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
                       qty: Optional[float], amount: Optional[float], strategy: str,
                       log_file: str, sstate: Dict[str, Any],
-                      entry_price: Optional[float]) -> None:
-    """Book the filled part (if any) and record a non-FILLED order."""
+                      entry_price: Optional[float],
+                      cooldown_days: Optional[int] = None) -> None:
+    """Book the filled part (if any) and record a non-FILLED order.
+
+    cooldown_days: set by the loss exits (daily_loss_limit, max_drawdown,
+    dynamic_sl). It travels with a working order so the cooldown is applied
+    when the order fills later, not only when it fills at once (re-check R2)."""
     filled = float(o["filled_quantity"] or 0.0)
     price = o["average_price"]
     booked = 0.0
@@ -1567,7 +1572,12 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
             "order_id": order_id, "side": side, "qty": qty, "amount": amount,
             "strategy": strategy, "filled_booked": booked,
             "entry_price": entry_price, "submitted_at": utcnow().isoformat(),
+            "cooldown_days": cooldown_days,
         }
+    elif side == "SELL" and booked > 0 and cooldown_days:
+        # A loss exit that partly filled before it ended: the shares sold at
+        # a loss, so the cooldown applies as it would for a full fill (R2).
+        trigger_cooldown(sstate, int(cooldown_days))
     details = (f"{side} order={order_id} status={o['status']} filled={filled} "
                f"booked={booked} reason={o.get('reject_reason')}")
     append_log(log_file, event, symbol=sym, side=side, order_id=order_id,
@@ -1582,7 +1592,8 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
 
 def confirm_sell(client: "PublicClient", result: Dict[str, Any], sym: str, qty: float,
                  strategy: str, log_file: str, sstate: Dict[str, Any],
-                 entry_price: Optional[float] = None) -> Optional[Dict[str, Any]]:
+                 entry_price: Optional[float] = None,
+                 cooldown_days: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """{"qty", "price"} when Public reports the SELL FILLED, else None (the
     caller must then book nothing as closed)."""
     if client.dry_run:
@@ -1592,7 +1603,7 @@ def confirm_sell(client: "PublicClient", result: Dict[str, Any], sym: str, qty: 
     if o["outcome"] == "filled":
         return {"qty": o["filled_quantity"], "price": o["average_price"]}
     _order_not_filled(o, order_id, sym, "SELL", qty, None, strategy, log_file,
-                      sstate, entry_price)
+                      sstate, entry_price, cooldown_days=cooldown_days)
     return None
 
 
@@ -1661,6 +1672,10 @@ def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
         append_log(log_file, "ORDER_RESOLVED", symbol=sym, side=side, order_id=order_id,
                    status=o["status"], details=f"{side} filled={filled} price={price}")
         print_status("ORDER_RESOLVED", f"{sym} {side} {o['status']} filled={filled}")
+        if side == "SELL" and filled > 0 and p.get("cooldown_days"):
+            # Re-check R2: a loss exit that filled late still starts the
+            # multi-day cooldown, exactly as an immediate fill does.
+            trigger_cooldown(ss, int(p["cooldown_days"]))
         if side == "SELL" and o["outcome"] == "filled":
             pnl_pct = ((price - entry) / entry) if (entry and price) else None
             pnl_usd = ((price - entry) * filled) if (entry and price) else None
@@ -2440,7 +2455,7 @@ def run_live_cycle(
                 monitor.log_error("place_sell_daily_loss", sell_err, symbol=sym, severity="warning")
                 continue
             fill = confirm_sell(client, result, sym, qty, "daily_loss_limit", log_file, sstate,
-                                entry_price=entry_price)
+                                entry_price=entry_price, cooldown_days=loss_cooldown_days)
             if fill is None:
                 continue
             trades_today += 1
@@ -2498,7 +2513,7 @@ def run_live_cycle(
                 monitor.log_error("place_sell_max_drawdown", sell_err, symbol=sym, severity="warning")
                 continue
             fill = confirm_sell(client, result, sym, qty, "max_drawdown", log_file, sstate,
-                                entry_price=entry_price)
+                                entry_price=entry_price, cooldown_days=loss_cooldown_days)
             if fill is None:
                 continue
             trades_today += 1
@@ -2724,7 +2739,7 @@ def run_live_cycle(
                 monitor.log_error("place_sell_sl", sell_err, symbol=sym, severity="warning")
                 continue
             fill = confirm_sell(client, result, sym, qty, "dynamic_sl", log_file, sstate,
-                                entry_price=entry_price)
+                                entry_price=entry_price, cooldown_days=loss_cooldown_days)
             if fill is None:
                 continue
             trades_today += 1
