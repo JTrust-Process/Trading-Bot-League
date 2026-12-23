@@ -257,27 +257,35 @@ class Trader:
         fill_price = price
         order_id: str | None = None  # captured from API response, saved to Supabase
 
+        recorded_qty = size_estimate  # what the bot's own record says it bought
         if self._dry_run:
             log(f"[DRY RUN] Would SELL {symbol} qty={size_estimate:.8f}", self.run_id)
         else:
+            # Round 3 (2026-12-23): sell only what the bot bought. Public
+            # reports one holding for the whole account, which can include
+            # crypto the owner bought by hand; selling that figure sold the
+            # owner's crypto too. The sale is the smaller of the bot's record
+            # and the account's holding. Holding unknown -> no sale this run.
             try:
                 real_qty = get_crypto_position_quantity(self._get_account_id(), symbol)
-                if real_qty is not None and real_qty > 0:
-                    if size_estimate > 0 and abs(real_qty - size_estimate) / size_estimate > 0.01:
-                        log_warn(
-                            f"[trader] {symbol} size_estimate {size_estimate:.8f} differs from "
-                            f"actual position {real_qty:.8f} — using real quantity",
-                            self.run_id,
-                        )
-                    size_estimate = real_qty
-                else:
-                    log_warn(
-                        f"[trader] Could not fetch real {symbol} quantity — using estimate {size_estimate:.8f}",
-                        self.run_id,
-                    )
             except Exception as e:
-                log_warn(f"[trader] Portfolio quantity check failed: {e} — using estimate", self.run_id)
-
+                real_qty = None
+                log_warn(f"[trader] Portfolio quantity check failed: {e}", self.run_id)
+            if real_qty is None or real_qty <= 0:
+                msg = (f"Could not confirm the account holds {symbol}; not selling. "
+                       f"Bot record: {recorded_qty:.8f}. A person should check Public.")
+                log_error(f"[trader] SELL {symbol} refused — {msg}", self.run_id)
+                discord.notify_error(f"SELL {symbol}", msg)
+                return
+            size_estimate = min(recorded_qty, real_qty)
+            if real_qty > recorded_qty * 1.0001:
+                log_warn(
+                    f"[trader] {symbol} account holds {real_qty:.8f}, bot record "
+                    f"{recorded_qty:.8f} — selling only the bot's {size_estimate:.8f}",
+                    self.run_id,
+                )
+            remaining = None
+            filled_qty = 0.0
             try:
                 result   = place_order_sell(self._get_account_id(), symbol, size_estimate)
                 order_id = result.get("orderId") or result.get("_clientOrderId")
@@ -298,24 +306,13 @@ class Trader:
                             self.run_id,
                         )
                         fill_price = price
-                    if filled_qty > 0:
-                        size_estimate = filled_qty
 
-                # ─── Audit C2: partial-fill protection ───────────────────────
-                # Re-query post-trade quantity from Public. If anything is
-                # still on the books for this symbol, the SELL was partial.
-                # We compute PnL on what *did* fill and KEEP the position
-                # with the remaining size so the next cycle can finish it
-                # (or hit SL/TP normally). Without this guard the bot would
-                # delete the local position while Public still held crypto,
-                # producing wrong PnL and a permanent DESYNC flag.
                 try:
                     remaining = get_crypto_position_quantity(self._get_account_id(), symbol)
                 except Exception as e:
                     remaining = None
                     log_warn(
-                        f"[trader] SELL {symbol} post-trade quantity check failed: {e} "
-                        f"— assuming full fill",
+                        f"[trader] SELL {symbol} post-trade quantity check failed: {e}",
                         self.run_id,
                     )
 
@@ -324,34 +321,46 @@ class Trader:
                 discord.notify_error(f"SELL {symbol}", str(e))
                 return
 
-        # ─── Partial fill handling (C2) ───────────────────────────────────────
-        # `remaining` is the qty Public still holds after the SELL.
-        # - DRY_RUN path: skipped (no real order placed).
-        # - Live path with `remaining is None`: portfolio check failed; fall
-        #   back to the legacy "treat as full fill" behavior, which is at
-        #   worst the same as before this fix.
+        # ─── Partial fill handling (C2, round 3) ──────────────────────────────
+        # Sold quantity: Public's filled quantity; else the drop in the
+        # account's holding; else (both unknown) the legacy assumption that
+        # the order filled. Compared with the bot's record, not the account,
+        # so the owner's crypto never looks like an unsold remainder.
         partial_fill = False
-        if not self._dry_run and remaining is not None and remaining > 0:
-            partial_fill = True
-            sold_qty = max(0.0, size_estimate - remaining)
+        if not self._dry_run:
+            requested = size_estimate
+            if filled_qty and filled_qty > 0:
+                sold_qty = min(filled_qty, requested)
+            elif remaining is not None:
+                sold_qty = max(0.0, min(requested, real_qty - remaining))
+            else:
+                sold_qty = requested
             if sold_qty <= 0:
-                # Nothing actually sold — bail out without deleting the
-                # position or recording an exit. Next cycle will retry.
                 log_warn(
-                    f"[trader] SELL {symbol} appears to have filled 0 (remaining={remaining:.8f}, "
-                    f"requested={size_estimate:.8f}) — leaving position intact",
+                    f"[trader] SELL {symbol} appears to have filled 0 "
+                    f"(requested={requested:.8f}) — leaving position intact",
                     self.run_id,
                 )
                 discord.notify_error(
                     f"SELL {symbol}",
-                    f"Order returned but no fill detected (still holding {remaining:.8f}).",
+                    f"Order returned but no fill detected (requested {requested:.8f}).",
                 )
                 return
-            log_warn(
-                f"[trader] SELL {symbol} partial fill: sold {sold_qty:.8f}, "
-                f"{remaining:.8f} still held — keeping position open with reduced size",
-                self.run_id,
-            )
+            residual = recorded_qty - sold_qty
+            # The bot cannot still own more than the account still holds (a
+            # record that was an estimate can be slightly high).
+            if remaining is not None:
+                residual = min(residual, remaining)
+            elif sold_qty >= real_qty * (1 - 1e-6):
+                residual = 0.0
+            if residual > max(1e-8, recorded_qty * 1e-6):
+                partial_fill = True
+                remaining = residual
+                log_warn(
+                    f"[trader] SELL {symbol} partial: sold {sold_qty:.8f}, bot still owns "
+                    f"{residual:.8f} by its record — keeping position open with reduced size",
+                    self.run_id,
+                )
             size_estimate = sold_qty  # PnL only on what actually filled
 
         # P&L from actual quantities, then subtract round-trip fees.
