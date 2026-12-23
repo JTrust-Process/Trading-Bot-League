@@ -1050,6 +1050,39 @@ class PublicAuth:
 # -----------------------------
 # Public API Client
 # -----------------------------
+# Round 3 (2026-12-23): explicit, expected account only. Identical copies live
+# in league_core/public_api/auth.py, bots/stock_momentum_v1/bot.py and
+# bots/crypto_ema_atr_v1/crypto_bot/exchange/public_api.py (the bots also run
+# standalone); league_core/_account_guard_smoke.py checks they agree.
+def select_trading_account(accounts, pinned, no_bot_csv):
+    """Pure. (account_id, "") when allowed, else (None, reason). Never falls
+    back to the first account. Rules: PUBLIC_ACCOUNT_ID set; account list
+    readable; pin in it; pin not in PUBLIC_ACCOUNT_IDS_NO_BOT (accounts no bot
+    may trade or count, e.g. one run by another app); when the key sees more
+    than one account, PUBLIC_ACCOUNT_IDS_NO_BOT must be set, so the accounts
+    to leave alone are stated, not assumed; account type, when reported, is
+    BROKERAGE."""
+    pinned = (pinned or "").strip()
+    no_bot = {x.strip() for x in (no_bot_csv or "").split(",") if x.strip()}
+    if not pinned:
+        return None, "PUBLIC_ACCOUNT_ID is not set; no fallback to the first account"
+    if pinned in no_bot:
+        return None, "PUBLIC_ACCOUNT_ID is listed in PUBLIC_ACCOUNT_IDS_NO_BOT"
+    if accounts is None:
+        return None, "account list could not be read, so the pinned account is unverified"
+    accts = [a for a in accounts if isinstance(a, dict)]
+    match = [a for a in accts if str(a.get("accountId") or "") == pinned]
+    if not match:
+        return None, "PUBLIC_ACCOUNT_ID is not in this key's account list"
+    if len(accts) > 1 and not no_bot:
+        return None, ("this key sees several accounts and PUBLIC_ACCOUNT_IDS_NO_BOT is "
+                      "not set; list the accounts no bot may touch")
+    atype = str(match[0].get("accountType") or "").upper()
+    if atype and atype != "BROKERAGE":
+        return None, f"PUBLIC_ACCOUNT_ID is a {atype} account, not BROKERAGE"
+    return pinned, ""
+
+
 class PublicClient:
     def __init__(self, auth: PublicAuth, log_file: str, *, dry_run: bool = False):
         self.auth = auth
@@ -1068,11 +1101,9 @@ class PublicClient:
         and a newly-opened empty account can shadow the real one, causing the
         bot to read equity=0 / positions=[] and silently skip every TP/SL.
 
-        Resolution order:
-          1. PUBLIC_ACCOUNT_ID env var (preferred — explicit pin).
-          2. The only BROKERAGE account, if exactly one exists.
-          3. accounts[0] as a last-resort fallback (with a loud warning if
-             more than one account was returned).
+        Round 3 (2026-12-23): only the explicitly pinned PUBLIC_ACCOUNT_ID,
+        checked by select_trading_account. No sole-brokerage or accounts[0]
+        fallback; anything else raises and no order is placed.
         """
         if self._account_id:
             return self._account_id
@@ -1100,56 +1131,17 @@ class PublicClient:
             for a in accounts
         )
 
+        # Round 3 (2026-12-23): explicit, expected account only; no
+        # sole-brokerage or accounts[0] fallback. See select_trading_account.
         pinned = (os.environ.get("PUBLIC_ACCOUNT_ID") or "").strip()
-        chosen: Optional[dict[str, Any]] = None
-        selection_reason = ""
-
-        if pinned:
-            for a in accounts:
-                if str(a.get("accountId") or "") == pinned:
-                    chosen = a
-                    selection_reason = "env:PUBLIC_ACCOUNT_ID"
-                    break
-            if chosen is None:
-                # Pin set but not found — refuse to fall back silently. A bad
-                # pin would otherwise put us back into the original failure
-                # mode (wrong account, empty portfolio, no exits firing).
-                append_log(
-                    self.log_file, "ACCOUNT_PIN_NOT_FOUND",
-                    details=f"PUBLIC_ACCOUNT_ID={_mask(pinned)} not in accounts=[{summary}]",
-                )
-                raise RuntimeError(
-                    f"PUBLIC_ACCOUNT_ID={_mask(pinned)} did not match any "
-                    f"account returned by Public. Available: [{summary}]"
-                )
-
-        if chosen is None:
-            brokerage = [a for a in accounts if str(a.get("accountType") or "").upper() == "BROKERAGE"]
-            if len(brokerage) == 1:
-                chosen = brokerage[0]
-                selection_reason = "sole-brokerage"
-            elif len(accounts) == 1:
-                chosen = accounts[0]
-                selection_reason = "sole-account"
-
-        if chosen is None:
-            # Multiple accounts and no pin — fall back to [0] but make the
-            # ambiguity extremely visible so the user knows to set the env var.
-            chosen = accounts[0]
-            selection_reason = "fallback-index-0-AMBIGUOUS"
-            append_log(
-                self.log_file, "ACCOUNT_AMBIGUOUS",
-                details=(
-                    f"{len(accounts)} accounts returned and PUBLIC_ACCOUNT_ID "
-                    f"not set; defaulting to [0]. Set PUBLIC_ACCOUNT_ID to one of: "
-                    f"[{summary}]"
-                ),
-            )
-            print_status(
-                "ACCOUNT_AMBIGUOUS",
-                f"{len(accounts)} accounts; defaulting to [0]. "
-                f"Set PUBLIC_ACCOUNT_ID. Available: [{summary}]",
-            )
+        acct, why = select_trading_account(accounts, pinned,
+                                           os.environ.get("PUBLIC_ACCOUNT_IDS_NO_BOT"))
+        if not acct:
+            append_log(self.log_file, "ACCOUNT_REFUSED",
+                       details=f"{why}; accounts=[{summary}]")
+            raise RuntimeError(f"Refusing to trade: {why}. Available: [{summary}]")
+        chosen = next(a for a in accounts if str(a.get("accountId") or "") == acct)
+        selection_reason = "env:PUBLIC_ACCOUNT_ID"
 
         self._account_id = str(chosen["accountId"])
         append_log(
