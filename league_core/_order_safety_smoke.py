@@ -207,7 +207,8 @@ def test_etf_outcomes() -> None:
 
 
 def test_etf_exit_guard() -> None:
-    base = {"quantity": 0.415, "entry_price": 600.0, "amount_usd": 249.0, "is_paper": False, "metadata": {}}
+    base = {"quantity": 0.415, "entry_price": 600.0, "amount_usd": 249.0, "is_paper": False,
+            "metadata": {"fill_order_ids": ["b0"]}}
     cases = [
         ("paper lot refused", dict(base, is_paper=True), 1.0, None, "PAPER_LOT_REFUSED"),
         ("unknown is_paper refused", dict(base, is_paper=None), 1.0, None, "PAPER_LOT_REFUSED"),
@@ -218,6 +219,8 @@ def test_etf_exit_guard() -> None:
         ("held below precision refused", base, 0.000004, None, "NOT_HELD"),
         ("held less than ledger: capped to held", base, 0.2, 0.2, "SELL_CAPPED_TO_HOLDINGS"),
         ("held more than ledger: ledger quantity", base, 5.0, 0.415, None),
+        ("row without a confirmed fill of the bot's own order refused (round 3d)",
+         dict(base, metadata={}), 5.0, None, "LEDGER_UNCONFIRMED"),
     ]
     for name, pos, held, want, event in cases:
         f = FakeLeague(); M = _etf(f, held=held)
@@ -298,7 +301,7 @@ def test_etf_cycle() -> None:
         for sym in ("SPY", "QQQ", "VTI", "SCHD"):
             q = 249.0 / px[sym]
             f.positions[sym] = {"quantity": q, "entry_price": px[sym], "amount_usd": 249.0,
-                                "is_paper": False, "metadata": {}}
+                                "is_paper": False, "metadata": {"fill_order_ids": ["b0-" + sym]}}
         runs: list = []
         f.get_bot_mode = lambda bot_id=None: mode
         f.start_run = lambda *a, **k: "run-1"
@@ -315,11 +318,15 @@ def test_etf_cycle() -> None:
             return (False, "kill_switch_global") if refuse else (True, "ok")
         M_.risk = types.SimpleNamespace(preflight=preflight)
 
-        def sell(sym, qty):
+        def sell(sym, qty, before_send=None):
+            if before_send is not None and before_send("s-" + sym) is not True:
+                return {"ok": False, "order_id": "s-" + sym, "error": "pending_record_not_saved"}
             orders["s-" + sym] = {"status": "FILLED", "filledQuantity": str(qty), "averagePrice": str(px[sym])}
             return {"ok": True, "order_id": "s-" + sym, "response": {}}
 
-        def buy(sym, dollars):
+        def buy(sym, dollars, before_send=None):
+            if before_send is not None and before_send("b-" + sym) is not True:
+                return {"ok": False, "order_id": "b-" + sym, "error": "pending_record_not_saved"}
             orders["b-" + sym] = {"status": "FILLED", "filledQuantity": str(round(dollars / px[sym], 5)),
                                   "averagePrice": str(px[sym])}
             return {"ok": True, "order_id": "b-" + sym, "response": {}}

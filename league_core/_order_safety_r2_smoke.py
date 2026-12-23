@@ -141,18 +141,35 @@ class Broker:
         self.post_timeout = False     # Public accepts, our POST sees a timeout
         self.lookup_404 = False       # GET /order never finds anything
         self.holding_unknown = False
+        self.die_after_post = False   # round 3d: the run dies right after the POST
+        self.refuse = False           # round 3d: Public answers 400
+        self.on_post = None           # called after an order reaches Public
         self.n = 0
 
-    def _new(self, side, sym, qty):
+    def _new(self, side, sym, qty, before_send=None):
         self.n += 1
         oid = f"{side[0].lower()}{self.n}-{sym}"
+        if before_send is not None and before_send(oid) is not True:
+            return {"ok": False, "order_id": oid, "error": "pending_record_not_saved",
+                    "status_code": None}
+        die, self.die_after_post = self.die_after_post, False
+        if self.refuse:
+            return {"ok": False, "order_id": oid, "error": "http_400", "status_code": 400}
         st = self.after
         f = qty if st == "FILLED" else 0.0
+        if st == "PARTIAL":  # round 3d: part fills, then Public cancels the rest
+            st, f = "CANCELLED", round(qty * 0.5, 5)
+        if side == "SELL":
+            f = min(f, self.hold.get(sym, 0.0))
         self.orders[oid] = {"status": st, "quantity": str(qty), "_sym": sym, "_side": side}
         if f:
             self.orders[oid].update(filledQuantity=str(f), averagePrice=str(PX[sym]))
             self.hold[sym] = round(self.hold.get(sym, 0.0) + (f if side == "BUY" else -f), 10)
         self.posts.append((side, sym, round(qty, 5)))
+        if self.on_post:
+            self.on_post()
+        if die:
+            raise SystemExit("process killed after the POST")
         if self.post_timeout:
             return {"ok": False, "order_id": oid, "error": "network_error: timeout",
                     "status_code": None, "submission_unknown": True}
@@ -183,8 +200,10 @@ def world(ledger: Ledger, broker: Broker, regime: str = "risk_off", dry_run: boo
     eq = types.SimpleNamespace(**{k: getattr(EQ, k) for k in dir(EQ) if not k.startswith("__")})
     eq._is_dry_run = lambda explicit: dry_run
     eq.get_held_quantity = lambda sym: None if broker.holding_unknown else broker.hold.get(sym, 0.0)
-    eq.place_market_buy = lambda sym, dollars: broker._new("BUY", sym, round(dollars / PX[sym], 5))
-    eq.place_market_sell = lambda sym, qty: broker._new("SELL", sym, float(qty))
+    eq.place_market_buy = lambda sym, dollars, before_send=None: broker._new(
+        "BUY", sym, round(dollars / PX[sym], 5), before_send)
+    eq.place_market_sell = lambda sym, qty, before_send=None: broker._new(
+        "SELL", sym, float(qty), before_send)
     eq.get_order_outcome = broker.outcome
     M.equities = eq
     M._fetch_close = lambda sym: PX[sym]
@@ -203,7 +222,8 @@ def lots(ledger: Ledger, broker: Broker, usd: float = 100.0, **extra):
     for sym in ("SPY", "QQQ", "VTI", "SCHD"):
         q = round(usd / PX[sym], 8)
         ledger.positions[sym] = dict({"quantity": q, "entry_price": PX[sym], "amount_usd": usd,
-                                      "is_paper": False, "metadata": {}}, **extra)
+                                      "is_paper": False,
+                                      "metadata": {"fill_order_ids": ["b0-" + sym]}}, **extra)
         broker.hold[sym] = q
 
 
@@ -216,18 +236,22 @@ def buys(broker: Broker, sym: str = "SGOV") -> int:
 def test_r1_position_writes_fail() -> None:
     L, B = Ledger(), Broker()
     M, _ = world(L, B)
-    L.pos_write_ok = False
+    # Round 3d: the pre-send record is written; writes fail from the POST on.
+    B.on_post = lambda: setattr(L, "pos_write_ok", False)
     st = [M.run_cycle() for _ in range(4)]
     check("R1 position writes fail: SGOV bought once in 4 hourly cycles", buys(B) == 1, f"{B.posts}")
     check("R1 position writes fail: no cycle reports success", "success" not in st, str(st))
-    check("R1 position writes fail: LEDGER_WRITE_FAILED and HOLDING_UNTRACKED logged",
-          "LEDGER_WRITE_FAILED" in L.events and "HOLDING_UNTRACKED" in L.events, str(L.events))
+    # Round 3d: the order's pre-send record stays on the row, so later
+    # cycles look the order up (and fail to write) instead of reaching the
+    # holdings guard; either way nothing is bought again.
+    check("R1 position writes fail: LEDGER_WRITE_FAILED logged",
+          "LEDGER_WRITE_FAILED" in L.events, str(L.events))
 
 
 def test_r1_all_writes_fail() -> None:
     L, B = Ledger(), Broker()
     M, _ = world(L, B)
-    L.pos_write_ok = L.trade_write_ok = False
+    B.on_post = lambda: (setattr(L, "pos_write_ok", False), setattr(L, "trade_write_ok", False))
     st = [M.run_cycle() for _ in range(7)]
     check("R1 position and trade writes fail: SGOV bought once in 7 cycles", buys(B) == 1, f"{B.posts}")
     check("R1 position and trade writes fail: never success", "success" not in st, str(st))
@@ -462,6 +486,144 @@ TESTS = [test_r1_position_writes_fail, test_r1_all_writes_fail, test_r1_post_tim
          test_r1_holding_guard, test_r4_row_read_fails, test_r4_exit_row_unreadable,
          test_r5_stuck_lookup, test_r5_stuck_by_age, test_r6_dry_run_lot, test_plumbing,
          test_r1_dry_run_row_not_ledger, test_r1_reconcile_write_fails]
+
+
+def test_r3d_saved_before_send() -> None:
+    """Round 3d: each live ETF order is on its bot_positions row before the
+    POST, so a run that dies after the POST resends nothing."""
+    L, B = Ledger(), Broker(after="NEW")
+    M, _ = world(L, B)
+    seen = []
+    B.on_post = lambda: seen.append(
+        ((L.positions.get("SGOV") or {}).get("metadata") or {}).get("pending_order", {}).get("order_id"))
+    B.die_after_post = True
+    try:
+        M.run_cycle()
+    except SystemExit:
+        pass
+    check("3d BUY recorded on its row before the POST", seen and seen[0] in B.orders, f"{seen} {L.positions}")
+    B.on_post = None
+    st = [M.run_cycle() for _ in range(3)]
+    check("3d run died after the POST: no second BUY in 3 more cycles, order looked up",
+          buys(B) == 1, f"{B.posts}")
+    B.fill_all()
+    M.run_cycle()
+    row = L.positions.get("SGOV") or {}
+    check("3d it fills later: row = Public's fill, marked with the bot's order id, no rebuy",
+          buys(B) == 1 and float(row.get("quantity") or 0) > 0
+          and (row.get("metadata") or {}).get("fill_order_ids") == [seen[0]], f"{row}")
+
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    L.pos_write_ok = False
+    st = M.run_cycle()
+    check("3d record cannot be saved: nothing sent, ORDER_NOT_SENT, not success",
+          not B.posts and "ORDER_NOT_SENT" in L.events and st != "success", f"{B.posts} {st}")
+
+    L, B = Ledger(), Broker()
+    M, _ = world(L, B)
+    B.refuse = True
+    M.run_cycle()
+    pend = ((L.positions.get("SGOV") or {}).get("metadata") or {}).get("pending_order")
+    check("3d refused by Public: pre-send record removed (no phantom lookup)",
+          not pend and not (L.positions.get("SGOV") or {}).get("quantity"), f"{L.positions}")
+
+    L, B = Ledger(), Broker()
+    lots(L, B, metadata={})  # rows from before round 3d: no confirmed fill
+    M, _ = world(L, B, regime="risk_off")
+    st = M.run_cycle()
+    check("3d rows without a confirmed fill of the bot's own order: no SELL, LEDGER_UNCONFIRMED",
+          not [p for p in B.posts if p[0] == "SELL"] and "LEDGER_UNCONFIRMED" in L.events, f"{B.posts}")
+
+
+TESTS.append(test_r3d_saved_before_send)
+
+
+STATS: dict = {}
+TOTAL = [0, 0]
+
+
+def test_r3d_random_sequences(seeds: int = 200, cycles: int = 30) -> None:
+    """Random hourly cycles: regime flips, every answer Public can give
+    (filled, partial, rejected, working, lost answer, the run dying right
+    after the POST), ledger read/write outages, late fills and the owner's
+    own purchases of the same ETFs. The owner's shares are never sold, the
+    bot never sells more than it bought, a row never records more than the
+    bot's fills, and no order is booked twice."""
+    import random
+    bad = []
+    syms = ("SPY", "QQQ", "VTI", "SCHD", "SGOV")
+    for seed in range(seeds):
+        rng = random.Random(seed)
+        L, B = Ledger(), Broker()
+        M, mode = world(L, B)
+
+        def bars(sym, period=None, _m=mode):
+            k = {"risk_off": 1.1, "risk_on": 0.9}[_m["v"]]
+            return [{"close": (PX[sym] * k if (sym == "SPY" and i < 50) else PX[sym])}
+                    for i in range(60)]
+        M.get_public_bars = bars
+        owner = {s: 0.0 for s in syms}
+        TOTAL[1] = 0
+        STATS["_n"] = 0
+        for c in range(cycles):
+            if rng.random() < 0.12:
+                s_ = rng.choice(syms); q = rng.choice([0.5, 1.0, 3.0])
+                owner[s_] += q; B.hold[s_] = round(B.hold.get(s_, 0.0) + q, 10)
+            if rng.random() < 0.5:
+                B.fill_all()
+            mode["v"] = rng.choice(["risk_off", "risk_on"])
+            B.after = rng.choice(["FILLED", "FILLED", "NEW", "REJECTED", "PARTIAL"])
+            B.post_timeout = rng.random() < 0.15
+            B.die_after_post = rng.random() < 0.1
+            B.lookup_404 = rng.random() < 0.1
+            L.list_ok = rng.random() > 0.05
+            L.row_read_ok = rng.random() > 0.05
+            L.pos_write_ok = rng.random() > 0.08
+            L.trade_write_ok = rng.random() > 0.08
+            try:
+                M.run_cycle()
+            except SystemExit:
+                pass
+            TOTAL[0] = TOTAL[0] - TOTAL[1] + len(B.orders); TOTAL[1] = len(B.orders)
+            STATS["sells"] = STATS.get("sells", 0) + sum(1 for p in B.posts[STATS.get("_n", 0):] if p[0] == "SELL")
+            STATS["_n"] = len(B.posts)
+            L.list_ok = L.row_read_ok = L.pos_write_ok = L.trade_write_ok = True
+            B.post_timeout = B.die_after_post = B.lookup_404 = False
+            why = None
+            for s_ in syms:
+                net = 0.0
+                for o in B.orders.values():
+                    if o["_sym"] == s_:
+                        f = float(o.get("filledQuantity") or 0)
+                        net += f if o["_side"] == "BUY" else -f
+                row = L.positions.get(s_) or {}
+                meta = row.get("metadata") or {}
+                rec = float(row.get("quantity") or 0) if meta.get("fill_order_ids") else 0.0
+                pend = meta.get("pending_order") or {}
+                if pend.get("side") == "SELL":
+                    rec -= float((B.orders.get(pend.get("order_id")) or {}).get("filledQuantity") or 0) \
+                        - float(pend.get("booked_qty") or 0)
+                if B.hold.get(s_, 0.0) < owner[s_] - 1e-9:
+                    why = f"{s_}: owner's shares sold (hold {B.hold.get(s_)} < owner {owner[s_]})"
+                elif net < -1e-9:
+                    why = f"{s_}: bot sold more than it bought ({net})"
+                elif rec > net + 1e-6:
+                    why = f"{s_}: row records {rec} but the bot's fills net {net}"
+                if why:
+                    break
+            ids = [t.get("order_id") for t in L.trades if t.get("order_id")]
+            if not why and len(ids) != len(set(ids)):
+                why = f"an order booked twice: {ids}"
+            if why:
+                bad.append(f"seed {seed} cycle {c}: {why}")
+                break
+    STATS["etf_random_orders"] = TOTAL[0]
+    check(f"3d random cycles: owner's shares never sold, sells <= buys, rows <= fills, "
+          f"no double booking ({seeds} seeds x {cycles} cycles, {TOTAL[0]} orders, {STATS.get('sells', 0)} sells)", not bad, "; ".join(bad[:3]))
+
+
+TESTS.append(test_r3d_random_sequences)
 
 
 def main() -> int:

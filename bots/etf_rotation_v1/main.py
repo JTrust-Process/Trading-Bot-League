@@ -264,6 +264,56 @@ def _submission_unknown(run_id: Optional[str], symbol: str, side: str,
     return equities.get_order_outcome(str(order_id))
 
 
+# ── Saved before sending (added round 3d) ────────────────────────────────
+#
+# A live order is written to its bot_positions row (metadata.pending_order)
+# BEFORE the POST, so a run that dies after the POST leaves a record the
+# next cycle looks up (_reconcile_pending_orders) instead of a gap that
+# could resend. For a BUY with no open row a zero-quantity placeholder row
+# carries it. If the write fails, nothing is sent. If Public then refuses
+# the order outright, the record is removed again.
+
+def _presubmit(run_id: Optional[str], symbol: str, side: str, order_id: str,
+               pos: Optional[dict], submitted_qty: Optional[float]) -> bool:
+    meta = {k: v for k, v in ((pos or {}).get("metadata") or {}).items()}
+    meta["pending_order"] = {"order_id": order_id, "side": side, "booked_qty": 0.0,
+                             "submitted_qty": submitted_qty, "since": _utcnow_iso(),
+                             "lookup_failures": 0, "presubmit": True}
+    if pos:
+        q = float(pos.get("quantity") or 0.0)
+        ok = league.upsert_position(
+            symbol=symbol, asset_class="etf", status="open", quantity=q,
+            entry_price=pos.get("entry_price"), amount_usd=pos.get("amount_usd"),
+            is_paper=bool(pos.get("is_paper", False)), metadata=meta)
+    else:
+        ok = league.upsert_position(
+            symbol=symbol, asset_class="etf", status="open", quantity=0.0,
+            entry_at=_utcnow_iso(), amount_usd=0.0, is_paper=False, metadata=meta)
+    if ok is False:
+        league.log_event("ORDER_NOT_SENT", symbol=symbol,
+                         message=f"{side} {order_id}: order record could not be saved; not sent",
+                         run_id=run_id)
+        print(f"[etf]   {side} {symbol} not sent: order record could not be saved")
+        return False
+    return True
+
+
+def _presubmit_undo(run_id: Optional[str], symbol: str, side: str,
+                    pos: Optional[dict]) -> None:
+    """Public refused the order (or it was never sent): remove the record."""
+    if pos:
+        ok = league.upsert_position(
+            symbol=symbol, asset_class="etf", status="open",
+            quantity=float(pos.get("quantity") or 0.0), entry_price=pos.get("entry_price"),
+            amount_usd=pos.get("amount_usd"), is_paper=bool(pos.get("is_paper", False)),
+            metadata={k: v for k, v in (pos.get("metadata") or {}).items()
+                      if k != "pending_order"})
+    else:
+        ok = league.close_position(symbol=symbol, exit_at=_utcnow_iso(), pnl_usd=0.0,
+                                   pnl_pct=0.0, close_reason="order_not_sent")
+    _ledger_write(ok, "bot_positions undo pending", symbol, run_id)
+
+
 def _live_open_position(
     run_id: Optional[str],
     symbol: str,
@@ -289,19 +339,40 @@ def _live_open_position(
         print(f"[etf]   BUY {symbol} refused by risk: {reason_code}")
         return None
 
-    result = equities.place_market_buy(symbol, dollars)
+    live = not equities._is_dry_run(None)  # noqa: SLF001
+    row: Optional[dict] = None
+    if live:
+        read_ok, row = league.read_open_position(symbol)
+        if not read_ok:
+            return None
+    sent: list = []
+
+    def _before_send(order_id: str) -> bool:
+        if not live:
+            return True
+        ok = _presubmit(run_id, symbol, "BUY", order_id, row, None)
+        if ok:
+            sent.append(order_id)
+        return ok
+
+    result = equities.place_market_buy(symbol, dollars, before_send=_before_send)
+    row_meta = (row or {}).get("metadata") or None
+    row_qty = float((row or {}).get("quantity") or 0.0)
     if not result["ok"] and result.get("submission_unknown") and result.get("order_id"):
         outcome = _submission_unknown(run_id, symbol, "BUY", result)
         _apply_order_outcome(
             run_id, symbol, side="BUY", order_id=str(result["order_id"]),
-            outcome=outcome, booked_qty=0.0, position_qty=0.0, entry_price=None,
+            outcome=outcome, booked_qty=0.0, position_qty=row_qty,
+            entry_price=(row or {}).get("entry_price"),
             fallback_price=fallback_price, reason=reason, submitted_qty=None,
-            pre_trade=result.get("pre_trade") or {}, pos_metadata=None,
+            pre_trade=result.get("pre_trade") or {}, pos_metadata=row_meta,
         )
         if outcome["outcome"] == equities.OUTCOME_FILLED and outcome["terminal"]:
             return outcome["filled_quantity"]
         return None
     if not result["ok"]:
+        if sent:
+            _presubmit_undo(run_id, symbol, "BUY", row)
         league.log_event(
             "ORDER_FAILED", symbol=symbol,
             message=str(result.get("error") or "unknown"),
@@ -347,9 +418,9 @@ def _live_open_position(
     outcome = equities.get_order_outcome(order_id)
     done = _apply_order_outcome(
         run_id, symbol, side="BUY", order_id=order_id, outcome=outcome,
-        booked_qty=0.0, position_qty=0.0, entry_price=None,
+        booked_qty=0.0, position_qty=row_qty, entry_price=(row or {}).get("entry_price"),
         fallback_price=fallback_price, reason=reason,
-        submitted_qty=None, pre_trade=pre_trade, pos_metadata=None,
+        submitted_qty=None, pre_trade=pre_trade, pos_metadata=row_meta,
     )
     return outcome["filled_quantity"] if done else None
 
@@ -394,6 +465,15 @@ def _live_exit_quantity(run_id: Optional[str], symbol: str, pos: dict,
         refuse("DRY_RUN_LOT_REFUSED",
                "open row was opened by a dry run (metadata.dry_run); a real "
                "order may only exit a lot a real order bought. Reconcile the ledger.")
+        return None
+    if not equities._is_dry_run(None) and not (  # noqa: SLF001
+            isinstance(meta, dict) and meta.get("fill_order_ids")):
+        # Round 3d: one rule for every bot. A quantity is the bot's only
+        # after Public reported it FILLED for the bot's own order id. Rows
+        # written before this change (or by hand) carry no such proof.
+        refuse("LEDGER_UNCONFIRMED",
+               "open row has no confirmed fill of the bot's own BUY order "
+               "(metadata.fill_order_ids); reconcile it with Public first.")
         return None
     amount = pos.get("amount_usd")
     try:
@@ -460,7 +540,20 @@ def _live_close_position(
         print(f"[etf]   SELL {symbol} refused by risk: {reason_code}")
         return None
 
-    result = equities.place_market_sell(symbol, qty)
+    live = not equities._is_dry_run(None)  # noqa: SLF001
+    sent: list = []
+    row = {"quantity": recorded, "entry_price": entry_price, "is_paper": False,
+           "amount_usd": recorded * entry_price, "metadata": dict(pos_metadata or {})}
+
+    def _before_send(order_id: str) -> bool:
+        if not live:
+            return True
+        ok = _presubmit(run_id, symbol, "SELL", order_id, row, float(qty))
+        if ok:
+            sent.append(order_id)
+        return ok
+
+    result = equities.place_market_sell(symbol, qty, before_send=_before_send)
     if not result["ok"] and result.get("submission_unknown") and result.get("order_id"):
         outcome = _submission_unknown(run_id, symbol, "SELL", result)
         done = _apply_order_outcome(
@@ -477,6 +570,8 @@ def _live_close_position(
         return (((px - entry_price) * f) if entry_price > 0 else 0.0,
                 ((px / entry_price) - 1.0) if entry_price > 0 else 0.0)
     if not result["ok"]:
+        if sent:
+            _presubmit_undo(run_id, symbol, "SELL", row)
         league.log_event(
             "ORDER_FAILED", symbol=symbol,
             message=str(result.get("error") or "unknown"),
@@ -620,6 +715,11 @@ def _apply_order_outcome(
         # position_qty includes what this order already booked (booked_qty).
         base = max(float(position_qty or 0.0) - float(booked_qty or 0.0), 0.0)
         total = base + filled
+        if filled > 0 and price is not None:
+            # Round 3d: the proof a live exit accepts. A row's quantity is the
+            # bot's only when it comes from Public's fills of these orders.
+            ids = [i for i in (meta.get("fill_order_ids") or []) if i != order_id]
+            meta["fill_order_ids"] = ids + [order_id]
         if new_qty > 1e-12:
             _book_fill(run_id, symbol, "BUY", order_id, filled, price,
                        booked_qty, None, None, reason, trade_meta)
@@ -702,13 +802,21 @@ def _book_fill(run_id, symbol, side, order_id, filled, price, booked_qty,
             pnl_usd=pnl_usd, pnl_pct=pnl_pct, metadata=trade_meta,
         ), "bot_trades update", symbol, run_id)
         return
-    _ledger_write(league.log_trade(
+    ok = league.log_trade(
         symbol=symbol, side=side, asset_class="etf",
         quantity=filled, price=price, amount_usd=filled * price,
         pnl_usd=pnl_usd, pnl_pct=pnl_pct,
         reason=reason, strategy="etf_rotation_v1", is_paper=False,
         order_id=order_id, run_id=run_id, metadata=trade_meta,
-    ), "bot_trades insert", symbol, run_id)
+    )
+    if ok is False:
+        # Round 3d: a run that died after writing this order's trade row
+        # left the row in place; bot_trades holds one row per order id, so
+        # the insert fails. Updating that row is idempotent.
+        ok = league.update_trade_fill(
+            order_id, quantity=filled, price=price, amount_usd=filled * price,
+            pnl_usd=pnl_usd, pnl_pct=pnl_pct, metadata=trade_meta)
+    _ledger_write(ok, "bot_trades insert", symbol, run_id)
 
 
 # ── Stuck orders (added 2026-12-23, re-check R5) ─────────────────────────

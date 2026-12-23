@@ -577,6 +577,7 @@ def place_market_buy(
     amount_usd: float,
     *,
     dry_run: Optional[bool] = None,
+    before_send: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Place a market BUY for `amount_usd` of `symbol` (fractional notional).
 
@@ -623,6 +624,11 @@ def place_market_buy(
         result = _fail(order_id, reason, payload=payload)
         result["pre_trade"] = details
         return result
+    if before_send is not None and before_send(order_id) is not True:
+        # Round 3d: the caller could not record the order before sending.
+        result = _fail(order_id, "pending_record_not_saved", payload=payload)
+        result["pre_trade"] = details
+        return result
 
     result = _post_order(payload)
     result["pre_trade"] = details
@@ -634,6 +640,7 @@ def place_market_sell(
     quantity: float,
     *,
     dry_run: Optional[bool] = None,
+    before_send: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Place a market SELL of `quantity` shares of `symbol`.
 
@@ -667,6 +674,10 @@ def place_market_sell(
     if not allowed:
         _print(f"SELL {symbol} blocked by pre-trade check: {reason} {details}")
         result = _fail(order_id, reason, payload=payload)
+        result["pre_trade"] = details
+        return result
+    if before_send is not None and before_send(order_id) is not True:
+        result = _fail(order_id, "pending_record_not_saved", payload=payload)
         result["pre_trade"] = details
         return result
 
