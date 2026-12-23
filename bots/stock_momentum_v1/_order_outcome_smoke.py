@@ -397,6 +397,22 @@ def main() -> int:
           not worst, str(worst[:5]))
     _LB.clear()
     bot.supabase = saved_sb
+    # Round 3b (N3): dollar baselines follow the managed quantity.
+    ss6 = {"peak_value": 18.0, "day_start_value": 16.5}
+    bot.rescale_baselines(ss6, 0.2, 0.6)
+    check("first run after upgrade: whole-holding peak scaled to the bot's 0.2 of 0.6",
+          abs(ss6["peak_value"] - 6.0) < 1e-9 and abs(ss6["day_start_value"] - 5.5) < 1e-9
+          and ss6["baseline_qty"] == 0.2, str(ss6))
+    bot.rescale_baselines(ss6, 0.1, 0.5)
+    check("partial sale 0.2 -> 0.1: baselines halve (no false daily loss)",
+          abs(ss6["peak_value"] - 3.0) < 1e-9 and abs(ss6["day_start_value"] - 2.75) < 1e-9, str(ss6))
+    before = dict(ss6)
+    bot.rescale_baselines(ss6, 0.1, 0.5)
+    check("same quantity: unchanged", ss6 == before)
+    check("exit loop rescales before the drawdown checks",
+          0 < inspect.getsource(bot.run_live_cycle).find("rescale_baselines(")
+          < inspect.getsource(bot.run_live_cycle).find('peak = max(float(sstate.get("peak_value")'))
+
     src_all = inspect.getsource(bot.run_live_cycle)
     check("exit snapshots are gated on bot_owned_quantity before any sell",
           src_all.find("bot_owned_quantity(") != -1

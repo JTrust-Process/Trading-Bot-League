@@ -631,6 +631,25 @@ def bot_owned_quantity(symbol: str, sstate: Dict[str, Any]) -> Tuple[str, float]
     return "ok", q
 
 
+def rescale_baselines(sstate: Dict[str, Any], qty: float, account_qty: float) -> None:
+    """Round 3b (reviewer N3). peak_value and day_start_value are dollar
+    figures for a quantity. When the managed quantity changes without a
+    price move (a partial sale, or the first run after round 3 narrowed a
+    mixed holding to the bot's part), scale them to the new quantity, so a
+    smaller position is not read as a drawdown or a daily loss.
+    baseline_qty records the quantity they were measured on; without it
+    (state from before round 3b) they were for the whole account holding."""
+    bq = _pos_finite(sstate.get("baseline_qty"))
+    if abs(bq - qty) <= 1e-9:
+        return
+    base = bq if bq > 0 else (account_qty or qty)
+    f = qty / base if base > 0 else 1.0
+    for k in ("peak_value", "day_start_value"):
+        if _pos_finite(sstate.get(k)) > 0:
+            sstate[k] = float(sstate[k]) * f
+    sstate["baseline_qty"] = qty
+
+
 def reduce_recorded_quantity(symbol: str, sstate: Dict[str, Any], sold: float) -> None:
     """A SELL filled `sold` shares but the position stays open: lower the
     ledger row so the next exit cannot sell the owner's shares instead."""
@@ -1649,7 +1668,7 @@ ORDER_TERMINAL_STATUSES = frozenset({
 _FILL_PRICE_KEYS = ("averagePrice", "avgFillPrice", "fillPrice", "averageFillPrice",
                     "filledPrice", "executedPrice", "avgPrice")
 _ENTRY_STATE_KEYS = ("entry_price", "entry_amount", "entry_day", "entry_date",
-                     "entry_qty", "peak_value", "day_start_value")
+                     "entry_qty", "peak_value", "day_start_value", "baseline_qty")
 
 
 def _pos_finite(v: Any) -> float:
@@ -2274,6 +2293,7 @@ def run_live_cycle(
             monitor.log_error("untracked_holding", RuntimeError(msg), symbol=sym,
                               severity="warning")
             continue
+        account_qty = float(qty)
         if owned_qty < qty:
             frac = owned_qty / qty
             append_log(log_file, "MIXED_HOLDING", symbol=sym,
@@ -2286,6 +2306,7 @@ def run_live_cycle(
             "symbol": sym,
             "pos": pos,
             "qty": float(qty),
+            "account_qty": account_qty,
             "value": float(pos_value),
             "pnl_pct": pnl_pct,
             "pnl_usd": pnl_usd,
@@ -2444,6 +2465,9 @@ def run_live_cycle(
             append_log(log_file, "ORDER_STILL_PENDING", symbol=sym,
                        details="exits skipped this cycle: an earlier order is still working")
             continue
+
+        # Round 3b (reviewer N3): dollar baselines follow the managed quantity.
+        rescale_baselines(sstate, float(qty), _pos_finite(snap.get("account_qty")))
 
         # Roll day state at start of new trading day
         dkey = today_key_et()
@@ -2641,6 +2665,7 @@ def run_live_cycle(
             # here, so the >8% shrink needed to trigger it is easy to hit.
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=true_entry if true_entry > 0 else None,
@@ -2739,6 +2764,7 @@ def run_live_cycle(
             sstate.pop("entry_date", None)
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             sstate["halt_until_day_key_et"] = dkey
             trigger_cooldown(sstate, loss_cooldown_days)
             continue
@@ -2787,6 +2813,7 @@ def run_live_cycle(
             sstate.pop("entry_date", None)
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             sstate["halt_until_day_key_et"] = dkey
             trigger_cooldown(sstate, loss_cooldown_days)
             continue
@@ -2945,6 +2972,7 @@ def run_live_cycle(
             # here, so the >8% shrink needed to trigger it is easy to hit.
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=true_entry if true_entry > 0 else None,
@@ -3011,6 +3039,7 @@ def run_live_cycle(
             # here, so the >8% shrink needed to trigger it is easy to hit.
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=true_entry if true_entry > 0 else None,
