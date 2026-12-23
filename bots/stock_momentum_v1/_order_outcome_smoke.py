@@ -313,6 +313,12 @@ def main() -> int:
     bot.reduce_recorded_quantity("SCHD", ss3, 0.05)
     check("partial sell lowers both records", abs(ss3["entry_qty"] - 0.15) < 1e-12
           and abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{ss3} {rows}")
+    rows[0]["quantity"] = 0.2
+    ss5 = {"entry_qty": 0.2}
+    c = FakeClient({"pp": {"status": "CANCELLED", "filledQuantity": "0.05", "averagePrice": "27"}})
+    bot.confirm_sell(c, {"orderId": "pp"}, "SCHD", 0.2, "dynamic_sl", log, ss5, entry_price=28.0)
+    check("partly filled then cancelled exit lowers the records to 0.15",
+          abs(ss5["entry_qty"] - 0.15) < 1e-12 and abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{ss5} {rows}")
     bot.supabase = _SB(rows, fail=True)
     check("owned qty: records unreadable -> unreadable (never the broker qty)",
           bot.bot_owned_quantity("SCHD", {"entry_qty": 0.2}) == ("unreadable", 0.0))
