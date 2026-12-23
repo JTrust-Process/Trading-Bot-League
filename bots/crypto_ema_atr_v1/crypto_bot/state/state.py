@@ -23,6 +23,8 @@ def _default_state() -> dict:
         "position_desync":    {},
         # M3: per-symbol UTC-day token to rate-limit "ATR fallback in effect" alerts
         "atr_fallback_notified": {},
+        # Round 3d: BUY orders sent but not yet resolved, by symbol.
+        "pending_buys":       {},
     }
 
 
@@ -64,22 +66,26 @@ def _normalise(data: dict) -> dict:
     data.setdefault("last_exit_candle",   {})
     data.setdefault("position_desync",    {})
     data.setdefault("atr_fallback_notified", {})
+    data.setdefault("pending_buys", {})
     return data
 
 
-def save_state(state: dict) -> None:
+def save_state(state: dict) -> bool:
+    """Write state.json (raises if that fails) and mirror it to Supabase.
+    Returns True when the mirror was written too. Round 3d: the trader
+    sends an order only when both copies hold its pending record; on Fly
+    the file is lost when the machine restarts, so the mirror is the copy
+    a restarted run reads."""
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
     os.replace(tmp, STATE_FILE)
-
-    # H1: also mirror to Supabase as a recovery net for cache misses /
-    # eviction. Best-effort — failures here don't impact the local save.
     try:
         from crypto_bot.state.remote import save_state_to_supabase
-        save_state_to_supabase(state)
+        return save_state_to_supabase(state) is not False
     except Exception as e:
         print(f"[state] Supabase mirror failed: {e}")
+        return False
 
 
 def append_price(state: dict, symbol: str, price: float) -> None:

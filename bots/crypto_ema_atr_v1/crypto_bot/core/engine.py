@@ -74,6 +74,12 @@ def _reconcile_with_public(state: dict, symbols: list, run_id: str | None) -> bo
         try:
             real_qty = get_crypto_position_quantity(account_id, symbol)
             local_has_position = symbol in state.get("positions", {})
+            if (state.get("pending_buys") or {}).get(symbol):
+                # Round 3d: a BUY still being looked up explains a holding
+                # with no position yet; the loop resolves it first.
+                log_warn(f"[engine] {symbol} has a BUY order being looked up; "
+                         f"desync check skipped this run", run_id)
+                continue
             real_has_position  = real_qty is not None and real_qty > 0
 
             if real_has_position and real_qty is not None and not local_has_position:
@@ -227,8 +233,12 @@ def run(monitor: Monitor, run_id: str | None) -> None:
                 f"{symbol} signal={signal} price={price:.2f} gap_pct={gap_pct:.4f}",
             )
 
-            # 0. A SELL from an earlier run is still unresolved: look it up,
-            #    never send another (round 3b, reviewer N2).
+            # 0. An order from an earlier run is still unresolved: look it
+            #    up, never send another (round 3b N2 for SELL, round 3d N6
+            #    for BUY).
+            if trader.has_pending_buy(symbol):
+                trader.resolve_pending_buy(symbol, price)
+                continue
             if trader.has_pending_sell(symbol):
                 trader.resolve_pending_sell(symbol, price)
                 continue

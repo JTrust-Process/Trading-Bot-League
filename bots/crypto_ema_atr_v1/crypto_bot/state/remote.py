@@ -65,9 +65,10 @@ def _key() -> str:
     return key
 
 
-def save_state_to_supabase(state: dict) -> None:
-    """Best-effort upsert. Never raises — state.json is the source of truth
-    on the happy path; this is just a recovery net."""
+def save_state_to_supabase(state: dict) -> bool:
+    """Upsert. Never raises. Returns True when written (round 3d: the
+    trader requires it before sending an order, because the local file
+    does not survive a machine restart on Fly)."""
     try:
         get_client().table(_TABLE).upsert(
             {
@@ -79,6 +80,8 @@ def save_state_to_supabase(state: dict) -> None:
         ).execute()
     except Exception as e:
         print(f"[state.remote] save_state_to_supabase failed: {e}")
+        return False
+    return True
 
 
 def load_state_from_supabase() -> dict | None:

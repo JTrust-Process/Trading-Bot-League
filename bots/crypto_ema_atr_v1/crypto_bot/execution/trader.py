@@ -64,33 +64,6 @@ def _pending_stuck(p: dict) -> str | None:
 
 
 
-def _poll_fill_price(account_id: str, order_id: str, fallback_price: float) -> tuple[float, float]:
-    for attempt in range(1, FILL_POLL_ATTEMPTS + 1):
-        try:
-            order = get_order(account_id, order_id)
-            status     = order.get("status", "")
-            avg_price  = order.get("averagePrice")
-            filled_qty = order.get("filledQuantity")
-
-            if status == "FILLED" and avg_price:
-                return float(avg_price), float(filled_qty or 0)
-
-            if status in ("CANCELLED", "REJECTED", "EXPIRED"):
-                log_warn(f"[trader] Order {order_id} ended with status {status}")
-                return fallback_price, 0.0
-
-            if attempt < FILL_POLL_ATTEMPTS:
-                time.sleep(FILL_POLL_DELAY)
-
-        except Exception as e:
-            if attempt < FILL_POLL_ATTEMPTS:
-                time.sleep(FILL_POLL_DELAY)
-            else:
-                log_warn(f"[trader] Could not confirm fill for {order_id}: {e} — using quote price")
-
-    return fallback_price, 0.0
-
-
 def compute_stop_levels(symbol: str, entry: float, run_id: str | None) -> tuple[float, float, str]:
     """
     Calculate stop loss and take profit levels for a hypothetical entry at
@@ -158,7 +131,44 @@ class Trader:
             self._account_id = get_primary_account_id()
         return self._account_id
 
+    # ── Saving before sending (round 3c P1, round 3d) ─────────────────────────
+    def _save_before_send(self) -> str | None:
+        """Write the pending order to BOTH copies of state before the POST.
+        None when saved; otherwise why not (then nothing may be sent). The
+        local file alone is not enough: Fly loses it when the machine
+        restarts, and the restarted run reads the Supabase mirror."""
+        try:
+            mirrored = save_state(self.state)
+        except Exception as e:
+            return f"state file could not be written ({e})"
+        if mirrored is False:
+            return "state mirror could not be written"
+        return None
+
+    def _log_once(self, order_id, recovered: bool, *args, **kwargs) -> bool:
+        """Write the trade row unless a later run finds Public's order id is
+        already logged (its state was an older copy). False when the trade
+        log could not be read: the caller then books nothing yet."""
+        if recovered and order_id and not self._dry_run:
+            rec = supabase_logger.trade_recorded(order_id)
+            if rec is None:
+                return False
+            if rec:
+                log_warn(f"[trader] order {order_id} already in the trade log; not logged again",
+                         self.run_id)
+                return True
+        supabase_logger.log_trade(*args, order_id=order_id, **kwargs)
+        return True
+
     # ── BUY ────────────────────────────────────────────────────────────────────
+    # Round 3d (reviewer N6): a BUY records a position only for what Public
+    # reports FILLED for the bot's own order id. The order is saved as
+    # pending_buys[symbol] before the POST; a rejected, cancelled or expired
+    # order books nothing; a partial books the filled part; a lost answer or
+    # a working order is looked up on later runs, never re-bought.
+    def has_pending_buy(self, symbol: str) -> bool:
+        return bool((self.state.get("pending_buys") or {}).get(symbol))
+
     def buy(
         self,
         symbol: str,
@@ -168,114 +178,162 @@ class Trader:
     ) -> None:
         """
         Audit C3: callers may now pass pre-computed (sl, tp, method) so the
-        same ATR result that drove sizing is also used as the stop/target —
-        avoids double-computation and a possible drift between sizing and
-        stop placement if ATR changed between calls.
+        same ATR result that drove sizing is also used as the stop/target.
         """
-        fill_price = price
-        actual_qty: float | None = None
-        order_id:   str | None   = None  # captured from API response, saved to Supabase
-
+        if self.has_pending_buy(symbol) or symbol in self.positions:
+            log_warn(f"[trader] BUY {symbol} skipped — an order or position already exists",
+                     self.run_id)
+            return
         if self._dry_run:
             log(f"[DRY RUN] Would BUY {symbol} ${usd_amount:.2f}", self.run_id)
-        else:
-            try:
-                cash_bp = get_cash_buying_power(self._get_account_id())
-                buffer  = get_min_buying_power_buffer()
-                if cash_bp - usd_amount < buffer:
-                    log_warn(
-                        f"[trader] BUY {symbol} skipped — buying power ${cash_bp:.2f} "
-                        f"would drop below ${buffer:.2f} buffer after ${usd_amount:.2f} order",
-                        self.run_id,
-                    )
-                    return
-                log(
-                    f"[trader] Buying power check passed — ${cash_bp:.2f} available, "
-                    f"need ${usd_amount:.2f} + ${buffer:.2f} buffer",
+            self._open_position(symbol, price, usd_amount / price, sl_tp, None,
+                                estimated=True, recovered=False)
+            return
+
+        try:
+            cash_bp = get_cash_buying_power(self._get_account_id())
+            buffer  = get_min_buying_power_buffer()
+            if cash_bp - usd_amount < buffer:
+                log_warn(
+                    f"[trader] BUY {symbol} skipped — buying power ${cash_bp:.2f} "
+                    f"would drop below ${buffer:.2f} buffer after ${usd_amount:.2f} order",
                     self.run_id,
-                )
-            except Exception as e:
-                # FAIL CLOSED — if we can't verify buying power, don't trade.
-                # Old behavior was to proceed; audit flagged this as risky.
-                # Better to skip a trade than to over-leverage during an API outage.
-                log_error(
-                    f"[trader] BUY {symbol} skipped — buying power check failed: {e}",
-                    self.run_id,
-                )
-                discord.notify_error(
-                    f"BUY {symbol}",
-                    f"Buying power check failed: {e}",
                 )
                 return
+            log(
+                f"[trader] Buying power check passed — ${cash_bp:.2f} available, "
+                f"need ${usd_amount:.2f} + ${buffer:.2f} buffer",
+                self.run_id,
+            )
+        except Exception as e:
+            # FAIL CLOSED — if we can't verify buying power, don't trade.
+            log_error(f"[trader] BUY {symbol} skipped — buying power check failed: {e}", self.run_id)
+            discord.notify_error(f"BUY {symbol}", f"Buying power check failed: {e}")
+            return
 
-            try:
-                result   = place_order_buy(self._get_account_id(), symbol, usd_amount)
-                order_id = result.get("orderId") or result.get("_clientOrderId")
-
-                if order_id:
-                    raw_fill, raw_qty = _poll_fill_price(self._get_account_id(), order_id, price)
-                    if raw_fill > 0:
-                        fill_price = raw_fill
-                        if fill_price != price:
-                            log(
-                                f"[trader] BUY {symbol} fill price {fill_price:.2f} (quote was {price:.2f})",
-                                self.run_id,
-                            )
-                    else:
-                        log_warn(
-                            f"[trader] BUY {symbol} fill price from API was invalid ({raw_fill:.2f}) "
-                            f"— using quote price {price:.2f}",
-                            self.run_id,
-                        )
-                        fill_price = price
-                    if raw_qty > 0:
-                        actual_qty = raw_qty
-
-            except Exception as e:
-                log_error(f"[trader] BUY {symbol} failed: {e}", self.run_id)
+        order_id = str(uuid.uuid4())
+        pend = self.state.setdefault("pending_buys", {})
+        pend[symbol] = {
+            "order_id": order_id, "usd_amount": usd_amount, "quote": price,
+            "sl_tp": list(sl_tp) if sl_tp else None,
+            "submitted_at": _utcnow_iso(), "lookups": 0,
+        }
+        why = self._save_before_send()
+        if why:
+            pend.pop(symbol, None)
+            log_error(f"[trader] BUY {symbol} not sent — {why}", self.run_id)
+            discord.notify_error(f"BUY {symbol}", f"{why}; not buying")
+            return
+        try:
+            place_order_buy(self._get_account_id(), symbol, usd_amount, client_order_id=order_id)
+        except Exception as e:
+            if _definite_refusal(e):
+                pend.pop(symbol, None)
+                log_error(f"[trader] BUY {symbol} refused by Public: {e}", self.run_id)
                 discord.notify_error(f"BUY {symbol}", str(e))
                 return
+            log_warn(f"[trader] BUY {symbol} order {order_id}: answer lost ({e}); "
+                     f"looking it up, not resending", self.run_id)
+        self.resolve_pending_buy(symbol, price, polls=FILL_POLL_ATTEMPTS, recovered=False)
 
-        size_estimate = actual_qty if actual_qty else (usd_amount / fill_price)
+    def resolve_pending_buy(self, symbol: str, price: float, polls: int = 1,
+                            recovered: bool = True) -> None:
+        pend = self.state.setdefault("pending_buys", {})
+        p = pend.get(symbol)
+        if not p:
+            return
+        order, status = self._lookup(p["order_id"], polls)
+        filled = _num((order or {}).get("filledQuantity"))
+        if status == "FILLED" and filled <= 0:
+            status = "FILLED_NO_QTY"  # never booked as nothing, never guessed
+        if status not in _TERMINAL:
+            self._still_pending("BUY", symbol, p, status)
+            return
+        if filled <= 0:
+            pend.pop(symbol, None)
+            log_warn(f"[trader] BUY {symbol} order {p['order_id']} ended {status}; nothing bought",
+                     self.run_id)
+            discord.notify_error(f"BUY {symbol}", f"Order ended {status} with no fill.")
+            return
+        avg = _num((order or {}).get("averagePrice"))
+        fill_price = avg if avg > 0 else float(p.get("quote") or price)
+        sl_tp = tuple(p["sl_tp"]) if p.get("sl_tp") else None
+        if not self._open_position(symbol, fill_price, filled, sl_tp, p["order_id"],
+                                   estimated=avg <= 0, recovered=recovered,
+                                   usd_amount=float(p.get("usd_amount") or 0)):
+            return  # trade log unreadable: stays pending, looked up next run
+        pend.pop(symbol, None)
 
-        # ATR-based SL/TP (with fallback to fixed %).
-        # If the engine pre-computed (to drive position sizing), reuse those
-        # values rather than calling compute_atr() a second time.
+    def _open_position(self, symbol, fill_price, qty, sl_tp, order_id, *,
+                       estimated, recovered, usd_amount=None) -> bool:
         if sl_tp is not None:
             sl, tp, method = sl_tp
         else:
             sl, tp, method = compute_stop_levels(symbol, fill_price, self.run_id)
-
-        # Monotonic index, NOT len(price_history) — that list is capped at
-        # PRICE_HISTORY_SIZE, so once saturated its length is constant and
-        # candles_held computed against it was permanently 0, which pinned
-        # `candles_held < MIN_HOLD_CANDLES` to True and killed the signal
-        # exit outright. See state.candle_index() (fixed 2026-08-08).
+        reason = "DRY_RUN/entry" if self._dry_run else "entry"
+        if not self._log_once(order_id, recovered, symbol, "BUY", fill_price, qty, 0.0,
+                              reason, self.run_id):
+            log_warn(f"[trader] BUY {symbol} order {order_id}: trade log unreadable; "
+                     f"kept pending", self.run_id)
+            return False
+        # Monotonic index, NOT len(price_history) — see state.candle_index().
         candles_at_entry = candle_index(self.state, symbol)
-
         self.positions[symbol] = {
             "entry":            fill_price,
-            "usd_amount":       usd_amount,
-            "size_estimate":    size_estimate,
+            "usd_amount":       qty * fill_price,
+            "size_estimate":    qty,
             "stop_loss":        sl,
             "take_profit":      tp,
             "candles_at_entry": candles_at_entry,
             "entry_candle":     candles_at_entry,  # legacy compat
             "exit_method":      method,            # "ATR" or "FIXED" — for analysis
         }
-
+        if self._dry_run:
+            self.positions[symbol]["dry_run"] = True
+        else:
+            # The only proof a live sell accepts (round 3d): Public's FILLED
+            # quantity for the bot's own order id.
+            self.positions[symbol]["buy_order_id"] = order_id
+            self.positions[symbol]["filled_qty"] = qty
+            if estimated:
+                self.positions[symbol]["entry_estimated"] = True
         mode = "DRY RUN " if self._dry_run else ""
         log(
-            f"{mode}BUY  {symbol} | fill={fill_price:.2f} | amount=${usd_amount:.2f} | "
-            f"qty={size_estimate:.8f} | SL={sl:.2f} TP={tp:.2f} ({method})",
+            f"{mode}BUY  {symbol} | fill={fill_price:.2f} | amount=${qty * fill_price:.2f} | "
+            f"qty={qty:.8f} | SL={sl:.2f} TP={tp:.2f} ({method})"
+            f"{' | asked $%.2f' % usd_amount if usd_amount else ''}",
             self.run_id,
         )
-
-        reason = "DRY_RUN/entry" if self._dry_run else "entry"
-        supabase_logger.log_trade(symbol, "BUY", fill_price, size_estimate, 0.0, reason, self.run_id, order_id=order_id)
-
         if not self._dry_run:
-            discord.notify_buy(symbol, fill_price, usd_amount, sl, tp)
+            discord.notify_buy(symbol, fill_price, qty * fill_price, sl, tp)
+        return True
+
+    def _lookup(self, order_id: str, polls: int):
+        order = None
+        status = ""
+        for attempt in range(max(1, polls)):
+            try:
+                order = get_order(self._get_account_id(), order_id)
+            except Exception as e:
+                order = None
+                log_warn(f"[trader] order {order_id} lookup failed: {e}", self.run_id)
+            status = str((order or {}).get("status") or "").upper()
+            if status in _TERMINAL:
+                break
+            if attempt < polls - 1:
+                time.sleep(FILL_POLL_DELAY)
+        return order, status
+
+    def _still_pending(self, side: str, symbol: str, p: dict, status: str) -> None:
+        p["lookups"] = 0 if status else int(p.get("lookups") or 0) + 1
+        why = _pending_stuck(p)
+        msg = (f"{side} {symbol} order {p['order_id']} status={status or 'NOT FOUND'}; "
+               f"waiting, not resent")
+        if why:
+            log_error(f"[trader] {msg}: {why}. A person must check it at Public.", self.run_id)
+            discord.notify_error(f"{side} {symbol} STUCK", f"{msg}: {why}.")
+        else:
+            log_warn(f"[trader] {msg}", self.run_id)
 
     # ── SELL ───────────────────────────────────────────────────────────────────
     # Round 3 (2026-12-23): sell only the bot's recorded quantity, never the
@@ -301,6 +359,20 @@ class Trader:
         usd_amount    = pos["usd_amount"]
         size_estimate = pos.get("size_estimate", 0)
 
+        if not self._dry_run:
+            # Round 3d: the one ownership check every live sell passes. A
+            # quantity is the bot's only when Public reported it FILLED for
+            # the bot's own BUY order; anything else may be the owner's.
+            why = self._not_bot_owned(pos)
+            if why:
+                msg = f"{why}; not selling. A person must check it against Public."
+                log_error(f"[trader] SELL {symbol} refused — {msg}", self.run_id)
+                discord.notify_error(f"SELL {symbol}", msg)
+                return
+
+        if (not size_estimate or size_estimate <= 0) and not self._dry_run:
+            size_estimate = _num(pos.get("filled_qty"))  # never dollars / price
+            pos["size_estimate"] = size_estimate
         if not size_estimate or size_estimate <= 0:
             size_estimate = usd_amount / entry_price
             log_warn(
@@ -342,11 +414,10 @@ class Trader:
         # Round 3c (reviewer P1): the pending order is saved BEFORE the POST,
         # so a process that dies mid-sale cannot send it again on the next
         # run. If the local state file cannot be written, nothing is sent.
-        try:
-            save_state(self.state)
-        except Exception as e:
+        why = self._save_before_send()
+        if why:
             pos.pop("pending_sell", None)
-            msg = f"could not save the order record before sending ({e}); not selling"
+            msg = f"could not save the order record before sending ({why}); not selling"
             log_error(f"[trader] SELL {symbol} refused — {msg}", self.run_id)
             discord.notify_error(f"SELL {symbol}", msg)
             return
@@ -363,39 +434,36 @@ class Trader:
                 f"looking it up, not resending",
                 self.run_id,
             )
-        self.resolve_pending_sell(symbol, price, polls=FILL_POLL_ATTEMPTS)
+        self.resolve_pending_sell(symbol, price, polls=FILL_POLL_ATTEMPTS, recovered=False)
 
-    def resolve_pending_sell(self, symbol: str, price: float, polls: int = 1) -> None:
+    @staticmethod
+    def _not_bot_owned(pos: dict) -> str | None:
+        if pos.get("dry_run"):
+            return "the position was opened by a dry run (no real order bought it)"
+        if not pos.get("buy_order_id") or _num(pos.get("filled_qty")) <= 0:
+            return ("the position has no confirmed fill of the bot's own BUY order "
+                    "(recorded before round 3d, or restored by hand)")
+        return None
+
+    def resolve_pending_sell(self, symbol: str, price: float, polls: int = 1,
+                             recovered: bool = True) -> None:
         pos = self.positions.get(symbol) or {}
         p = pos.get("pending_sell")
         if not p:
             return
-        order = None
-        status = ""
-        for attempt in range(max(1, polls)):
-            try:
-                order = get_order(self._get_account_id(), p["order_id"])
-            except Exception as e:
-                order = None
-                log_warn(f"[trader] order {p['order_id']} lookup failed: {e}", self.run_id)
-            status = str((order or {}).get("status") or "").upper()
-            if status in _TERMINAL:
-                break
-            if attempt < polls - 1:
-                time.sleep(FILL_POLL_DELAY)
+        order, status = self._lookup(p["order_id"], polls)
         if status not in _TERMINAL:
-            p["lookups"] = 0 if status else int(p.get("lookups") or 0) + 1
-            why = _pending_stuck(p)
-            msg = (f"SELL {symbol} order {p['order_id']} status={status or 'NOT FOUND'}; "
-                   f"waiting, not resent")
-            if why:
-                log_error(f"[trader] {msg}: {why}. A person must check it at Public.", self.run_id)
-                discord.notify_error(f"SELL {symbol} STUCK", f"{msg}: {why}.")
-            else:
-                log_warn(f"[trader] {msg}", self.run_id)
+            self._still_pending("SELL", symbol, p, status)
             return
-        pos.pop("pending_sell", None)
         filled = _num((order or {}).get("filledQuantity"))
+        if filled > 0 and recovered and not self._dry_run:
+            rec = supabase_logger.trade_recorded(p["order_id"])
+            if rec is None:
+                log_warn(f"[trader] SELL {symbol} order {p['order_id']}: trade log "
+                         f"unreadable; kept pending", self.run_id)
+                return
+            p["already_logged"] = bool(rec)
+        pos.pop("pending_sell", None)
         if status == "FILLED" and filled <= 0:
             filled = float(p.get("qty") or 0)
         if filled <= 0:
@@ -411,10 +479,11 @@ class Trader:
         held = float(p.get("held_at_submit") or 0)
         if residual <= max(1e-8, recorded * 1e-6) or (held > 0 and filled >= held * (1 - 1e-6)):
             residual = 0.0  # nothing left, or the record was an estimate a touch high
-        self._book_sell(symbol, fill_price, sold, p["order_id"], p.get("reason") or "exit", residual)
+        self._book_sell(symbol, fill_price, sold, p["order_id"], p.get("reason") or "exit", residual,
+                        already_logged=bool(p.get("already_logged")))
 
     def _book_sell(self, symbol: str, fill_price: float, sold: float, order_id,
-                   reason: str, residual: float) -> None:
+                   reason: str, residual: float, already_logged: bool = False) -> None:
         pos = self.positions[symbol]
         entry_price = pos["entry"]
         partial_fill = residual > 0
@@ -439,7 +508,12 @@ class Trader:
         full_reason = f"DRY_RUN/{reason}" if self._dry_run else reason
         if partial_fill:
             full_reason = f"{full_reason}/partial"
-        supabase_logger.log_trade(symbol, "SELL", fill_price, sold, pnl, full_reason, self.run_id, order_id=order_id)
+        if already_logged:
+            log_warn(f"[trader] order {order_id} already in the trade log; not logged again",
+                     self.run_id)
+        else:
+            supabase_logger.log_trade(symbol, "SELL", fill_price, sold, pnl, full_reason,
+                                      self.run_id, order_id=order_id)
 
         # Capital reflects only realised PnL (regardless of partial vs full).
         self.state["capital"] = self.state.get("capital", 0.0) + pnl
@@ -448,6 +522,8 @@ class Trader:
             # Keep the position with the bot's remaining size so a later exit
             # can close it; no win/loss, exit or notification yet.
             pos["size_estimate"] = residual
+            if pos.get("filled_qty") is not None:
+                pos["filled_qty"] = residual
             pos["usd_amount"]    = residual * entry_price
             return
 
