@@ -302,4 +302,32 @@ def log_trade(
     _post(cfg, "bot_trades", [row], upsert=False)
 
 
-__all__ = ["heartbeat", "start_run", "end_run", "log_trade"]
+def trade_recorded(order_id: str) -> Optional[bool]:
+    """Round 3d (reviewer P3): has a bot_trades row already been written for
+    this Public order id? True / False, or None when the League is
+    configured but could not be read (the caller then books nothing and
+    looks again next run). An unconfigured League has nothing to check, so
+    the answer is False."""
+    cfg = _config()
+    if cfg is None or not order_id:
+        return False
+    if requests is None:
+        return None
+    from urllib.parse import quote
+    url = (f"{cfg['url']}/rest/v1/bot_trades?bot_id=eq.{quote(cfg['bot_id'], safe='')}"
+           f"&order_id=eq.{quote(str(order_id), safe='')}&select=id&limit=1")
+    headers = {"apikey": cfg["key"], "Authorization": f"Bearer {cfg['key']}",
+               "Accept": "application/json"}
+    try:
+        resp = requests.get(url, headers=headers, timeout=5.0)
+        if resp.status_code >= 400:
+            _print(f"GET bot_trades status={resp.status_code}")
+            return None
+        rows = resp.json()
+    except Exception as e:  # noqa: BLE001
+        _print(f"GET bot_trades failed: {e!r}")
+        return None
+    return bool(rows) if isinstance(rows, list) else None
+
+
+__all__ = ["heartbeat", "start_run", "end_run", "log_trade", "trade_recorded"]

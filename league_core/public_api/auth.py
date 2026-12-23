@@ -174,90 +174,72 @@ def fetch_accounts() -> Optional[list[dict[str, Any]]]:
     return [a for a in accounts if isinstance(a, dict)]
 
 
+
+# Round 3 (2026-12-23): explicit, expected account only. Identical copies live
+# in league_core/public_api/auth.py, bots/stock_momentum_v1/bot.py and
+# bots/crypto_ema_atr_v1/crypto_bot/exchange/public_api.py (the bots also run
+# standalone); league_core/_account_guard_smoke.py checks they agree.
+def select_trading_account(accounts, pinned, no_bot_csv):
+    """Pure. (account_id, "") when allowed, else (None, reason). Never falls
+    back to the first account. Rules: PUBLIC_ACCOUNT_ID set; account list
+    readable; pin in it; pin not in PUBLIC_ACCOUNT_IDS_NO_BOT (accounts no bot
+    may trade or count, e.g. one run by another app); when the key sees more
+    than one account, PUBLIC_ACCOUNT_IDS_NO_BOT must be set, so the accounts
+    to leave alone are stated, not assumed; account type, when reported, is
+    BROKERAGE."""
+    pinned = (pinned or "").strip()
+    no_bot = {x.strip() for x in (no_bot_csv or "").split(",") if x.strip()}
+    if not pinned:
+        return None, "PUBLIC_ACCOUNT_ID is not set; no fallback to the first account"
+    if pinned in no_bot:
+        return None, "PUBLIC_ACCOUNT_ID is listed in PUBLIC_ACCOUNT_IDS_NO_BOT"
+    if accounts is None:
+        return None, "account list could not be read, so the pinned account is unverified"
+    accts = [a for a in accounts if isinstance(a, dict)]
+    match = [a for a in accts if str(a.get("accountId") or "") == pinned]
+    if not match:
+        return None, "PUBLIC_ACCOUNT_ID is not in this key's account list"
+    if len(accts) > 1 and not no_bot:
+        return None, ("this key sees several accounts and PUBLIC_ACCOUNT_IDS_NO_BOT is "
+                      "not set; list the accounts no bot may touch")
+    atype = str(match[0].get("accountType") or "").upper()
+    if atype and atype != "BROKERAGE":
+        return None, f"PUBLIC_ACCOUNT_ID is a {atype} account, not BROKERAGE"
+    return pinned, ""
+
+
 def get_account_id(*, force_refresh: bool = False) -> Optional[str]:
-    """Resolve and cache the brokerage accountId for trading calls. None
-    on failure.
+    """The brokerage accountId for trading calls, or None (refuse).
 
-    Resolution order:
-      1. PUBLIC_ACCOUNT_ID env var (preferred — explicit pin), VALIDATED
-         against the account list.
-      2. GET /userapigateway/trading/account, pick the first accountId.
+    Round 3 (2026-12-23): select_trading_account decides; there is no
+    fallback to the first account, and an unreadable account list now
+    refuses instead of trusting the pin. The cache is keyed by the pinned
+    id, so a bot with its own account in the same process never reuses
+    another bot's id.
 
-    VALIDATION (added 2026-07-25). This function previously trusted
-    PUBLIC_ACCOUNT_ID blindly. A stale/incorrect pin therefore produced
-    `{"code":47050,"message":"Account not found"}` on every order and a
-    404 on portfolio v2 — and because etf_rotation_v1 (the only consumer
-    of this client) has been live-but-dormant since June, the fault was
-    invisible. Its first real rebalance would have failed outright.
-
-    Now:
-      * pinned AND present in the account list -> use it.
-      * pinned AND NOT in the list             -> refuse (return None) and
-                                                  log the valid ids. Trading
-                                                  on the wrong account is
-                                                  worse than not trading.
-      * pinned but the list can't be fetched   -> trust the pin, warn. A
-                                                  network blip shouldn't
-                                                  halt trading, and Public
-                                                  will reject a bad id
-                                                  anyway.
-      * not pinned                             -> accounts[0], warn when
-                                                  there's more than one.
-
-    Set PUBLIC_ACCOUNT_ID_SKIP_VALIDATION=1 to restore the old
-    trust-blindly behavior (escape hatch; not recommended).
+    PUBLIC_ACCOUNT_ID_SKIP_VALIDATION=1 (hermetic tests) skips the account
+    list only; the pin must still be set and not in PUBLIC_ACCOUNT_IDS_NO_BOT.
     """
-    if not force_refresh and _account_cache.get("account_id"):
-        return str(_account_cache["account_id"])
-
     pinned = (os.getenv("PUBLIC_ACCOUNT_ID") or "").strip()
+    no_bot = os.getenv("PUBLIC_ACCOUNT_IDS_NO_BOT") or ""
+    if not force_refresh and pinned and _account_cache.get(pinned):
+        return pinned
     skip_validation = (
         (os.getenv("PUBLIC_ACCOUNT_ID_SKIP_VALIDATION") or "").strip().lower()
         in {"1", "true", "yes", "on"}
     )
-
-    if pinned and skip_validation:
-        _print(f"account id {_mask(pinned)} pinned; validation SKIPPED "
-               f"(PUBLIC_ACCOUNT_ID_SKIP_VALIDATION set)")
-        _account_cache["account_id"] = pinned
-        return pinned
-
-    accounts = fetch_accounts()
-
-    if pinned:
-        if accounts is None:
-            # Couldn't verify. Don't halt trading over a transient failure.
-            _print(f"account list unavailable; trusting pinned id {_mask(pinned)}")
-            _account_cache["account_id"] = pinned
-            return pinned
-        valid = {str(a.get("accountId")) for a in accounts if a.get("accountId")}
-        if pinned in valid:
-            _account_cache["account_id"] = pinned
-            return pinned
-        _print(
-            f"REFUSING: PUBLIC_ACCOUNT_ID={_mask(pinned)} is not in this "
-            f"key's account list. Valid ids: "
-            f"{sorted(_mask(v) for v in valid) or '(none)'}. "
-            f"Fix the secret — orders would fail with 'Account not found'."
-        )
+    if skip_validation:
+        acc, why = select_trading_account([{"accountId": pinned}] if pinned else [],
+                                          pinned, no_bot)
+        if acc:
+            _print(f"account id {_mask(pinned)} pinned; account list check SKIPPED")
+    else:
+        acc, why = select_trading_account(fetch_accounts(), pinned, no_bot)
+    if not acc:
+        _print(f"REFUSING to trade: {why}.")
         return None
-
-    # Not pinned — fall back to the first account.
-    if not accounts:
-        _print("no accounts available and PUBLIC_ACCOUNT_ID not set")
-        return None
-    if len(accounts) > 1:
-        _print(
-            f"WARNING: {len(accounts)} accounts returned and PUBLIC_ACCOUNT_ID "
-            f"is not set; defaulting to the first. Pin it explicitly to avoid "
-            f"trading on the wrong account."
-        )
-    acc_id = accounts[0].get("accountId")
-    if not acc_id:
-        _print("first account has no accountId field")
-        return None
-    _account_cache["account_id"] = str(acc_id)
-    return str(acc_id)
+    _account_cache[pinned] = True
+    return acc
 
 
 def reset_caches() -> None:
@@ -265,7 +247,7 @@ def reset_caches() -> None:
     called in production."""
     _token_cache["token"] = None
     _token_cache["expires_at"] = 0.0
-    _account_cache["account_id"] = None
+    _account_cache.clear()
 
 
 __all__ = [
@@ -275,5 +257,6 @@ __all__ = [
     "auth_headers",
     "fetch_accounts",
     "get_account_id",
+    "select_trading_account",
     "reset_caches",
 ]

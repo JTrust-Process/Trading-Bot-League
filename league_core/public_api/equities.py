@@ -23,7 +23,7 @@ already proven against production. Specifically:
     "orderType": "MARKET",
     "expiration": {"timeInForce": "DAY"},
     "amount":    "250.00"      (BUY only — dollar notional, 2 decimals)
-    "quantity":  "0.12345678"  (SELL only — shares, 8 decimals)
+    "quantity":  "0.12345"     (SELL only — shares, at most 5 decimals, rounded down)
   }
 
 Pre-trade safety (added 2026-07-24)
@@ -105,6 +105,7 @@ Design rules:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 import uuid
@@ -202,6 +203,35 @@ def deterministic_order_id(account_id: str, side: str, symbol: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, seed))
 
 
+
+# ── Quantity precision ─────────────────────────────────────────────────────
+#
+# FIXED 2026-12-22. SELL quantities were sent with 8 decimals. Public's
+# order API rejected them with HTTP 400 (observed 2026-12-22 20:17Z on the
+# live stock bot: it accepts at most 5 decimals for an equity quantity), so
+# every quantity-based SELL, including stop-loss and kill-switch exits,
+# failed. Quantities are now rounded DOWN to 5 decimals, so an order never
+# asks to sell more than the position holds; the remainder (< 0.00001
+# share) stays at the broker.
+EQUITY_QTY_DECIMALS = 5
+
+
+def format_equity_quantity(quantity: Any) -> Optional[str]:
+    """Return `quantity` rounded DOWN to EQUITY_QTY_DECIMALS as a string,
+    or None when it is not a positive number at that precision."""
+    from decimal import Decimal, InvalidOperation, ROUND_DOWN
+    try:
+        q = Decimal(str(float(quantity)))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if not q.is_finite():
+        return None
+    q = q.quantize(Decimal(1).scaleb(-EQUITY_QTY_DECIMALS), rounding=ROUND_DOWN)
+    if q <= 0:
+        return None
+    return f"{q:.{EQUITY_QTY_DECIMALS}f}"
+
+
 def _build_payload(
     order_id: str,
     side: str,
@@ -221,13 +251,19 @@ def _build_payload(
     if amount_usd is not None:
         body["amount"] = f"{round(float(amount_usd), 2):.2f}"
     if quantity is not None:
-        body["quantity"] = f"{float(quantity):.8f}"
+        body["quantity"] = format_equity_quantity(quantity)
     return body
 
 
 def _fail(order_id: Optional[str], error: str, *,
           status_code: Optional[int] = None,
-          payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+          payload: Optional[dict[str, Any]] = None,
+          submission_unknown: bool = False) -> dict[str, Any]:
+    # submission_unknown (added 2026-12-23, re-check R1): the request may
+    # have reached Public even though we got no usable answer (network
+    # error or timeout after sending, 5xx, non-JSON 2xx). The order can
+    # exist and fill, so callers must look it up by order_id and must not
+    # treat it as "nothing happened".
     return {
         "ok":          False,
         "order_id":    order_id,
@@ -235,6 +271,7 @@ def _fail(order_id: Optional[str], error: str, *,
         "status_code": status_code,
         "payload":     payload,
         "response":    None,
+        "submission_unknown": bool(submission_unknown),
     }
 
 
@@ -285,7 +322,8 @@ def _post_order(payload: dict[str, Any]) -> dict[str, Any]:
             resp = requests.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT)
         except requests.RequestException as e:
             _print(f"POST order network error: {e!r}")
-            return _fail(payload.get("orderId"), f"network_error: {e}", payload=payload)
+            return _fail(payload.get("orderId"), f"network_error: {e}", payload=payload,
+                         submission_unknown=True)
 
         if resp.status_code == 401 and attempt == 1:
             _print("401 from Public — refreshing token and retrying once")
@@ -298,13 +336,15 @@ def _post_order(payload: dict[str, Any]) -> dict[str, Any]:
                 f"http_{resp.status_code}",
                 status_code=resp.status_code,
                 payload=payload,
+                submission_unknown=(resp.status_code >= 500 or resp.status_code == 408),
             )
 
         try:
             body = resp.json()
         except ValueError:
             return _fail(payload.get("orderId"), "non_json_response",
-                         status_code=resp.status_code, payload=payload)
+                         status_code=resp.status_code, payload=payload,
+                         submission_unknown=True)
         return _ok(payload["orderId"], payload, body)
 
     # Unreachable — the for-loop always returns.
@@ -447,7 +487,7 @@ def preflight_single_leg(
     if amount_usd is not None:
         payload["amount"] = f"{round(float(amount_usd), 2):.2f}"
     if quantity is not None:
-        payload["quantity"] = f"{float(quantity):.8f}"
+        payload["quantity"] = format_equity_quantity(quantity)
 
     url = PREFLIGHT_URL_TMPL.format(account_id=account_id)
     for attempt in (1, 2):
@@ -537,6 +577,7 @@ def place_market_buy(
     amount_usd: float,
     *,
     dry_run: Optional[bool] = None,
+    before_send: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Place a market BUY for `amount_usd` of `symbol` (fractional notional).
 
@@ -583,6 +624,11 @@ def place_market_buy(
         result = _fail(order_id, reason, payload=payload)
         result["pre_trade"] = details
         return result
+    if before_send is not None and before_send(order_id) is not True:
+        # Round 3d: the caller could not record the order before sending.
+        result = _fail(order_id, "pending_record_not_saved", payload=payload)
+        result["pre_trade"] = details
+        return result
 
     result = _post_order(payload)
     result["pre_trade"] = details
@@ -594,6 +640,7 @@ def place_market_sell(
     quantity: float,
     *,
     dry_run: Optional[bool] = None,
+    before_send: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Place a market SELL of `quantity` shares of `symbol`.
 
@@ -608,6 +655,8 @@ def place_market_sell(
         return _fail(None, "quantity_invalid")
     if qty <= 0:
         return _fail(None, "quantity_non_positive")
+    if format_equity_quantity(qty) is None:
+        return _fail(None, "quantity_below_precision")
 
     account_id = auth.get_account_id()
     if not account_id:
@@ -625,6 +674,10 @@ def place_market_sell(
     if not allowed:
         _print(f"SELL {symbol} blocked by pre-trade check: {reason} {details}")
         result = _fail(order_id, reason, payload=payload)
+        result["pre_trade"] = details
+        return result
+    if before_send is not None and before_send(order_id) is not True:
+        result = _fail(order_id, "pending_record_not_saved", payload=payload)
         result["pre_trade"] = details
         return result
 
@@ -694,6 +747,157 @@ def get_fill_price(order_id: str) -> Optional[float]:
     return None
 
 
+# ── Order outcome (added 2026-12-23, review F2/F7) ─────────────────────────
+#
+# Public's place-order docs: a 200 "confirms submission, not execution".
+# Callers used to book an accepted order as a complete fill. They now ask
+# for the order's outcome and book only the quantity Public reports filled.
+#
+# Statuses (GET /order/{id}): NEW, PARTIALLY_FILLED, CANCELLED,
+# QUEUED_CANCELLED, FILLED, REJECTED, PENDING_REPLACE, PENDING_CANCEL,
+# EXPIRED, REPLACED. `filledQuantity` and `averagePrice` are present once the
+# order has traded.
+
+ORDER_TERMINAL_STATUSES = frozenset({
+    "FILLED", "CANCELLED", "QUEUED_CANCELLED", "REJECTED", "EXPIRED", "REPLACED",
+})
+
+OUTCOME_FILLED = "filled"      # terminal, whole quantity traded
+OUTCOME_PARTIAL = "partial"    # some quantity traded (terminal or still working)
+OUTCOME_FAILED = "failed"      # terminal, nothing traded
+OUTCOME_PENDING = "pending"    # still working (or unknown), nothing traded yet
+
+
+def _positive_finite(v: Any) -> float:
+    """float(v) if it is a finite number > 0, else 0.0."""
+    f = _to_float(v)
+    return f if f is not None and math.isfinite(f) and f > 0 else 0.0
+
+
+def classify_order(data: Any) -> dict[str, Any]:
+    """Pure: turn one GET /order/{id} body into an outcome dict.
+
+    {"outcome", "status", "filled_quantity", "average_price", "terminal",
+     "reject_reason"}. Anything unparseable is PENDING with 0 filled, so a
+    caller never books a trade it cannot see."""
+    d = data if isinstance(data, dict) else {}
+    status = str(d.get("status") or d.get("orderStatus") or "").upper()
+    filled = _positive_finite(d.get("filledQuantity"))
+    avg = _extract_fill_price(d) if filled > 0 else None
+    if avg is not None and not math.isfinite(avg):
+        avg = None
+    terminal = status in ORDER_TERMINAL_STATUSES
+    if status == "FILLED" and filled <= 0:
+        # FILLED without a filledQuantity: trust the ordered quantity only
+        # when Public states one. Otherwise we cannot book it.
+        filled = _positive_finite(d.get("quantity"))
+        avg = _extract_fill_price(d) if filled > 0 else None
+        if avg is not None and not math.isfinite(avg):
+            avg = None
+    if status == "FILLED" and filled <= 0:
+        # Public says FILLED but gives no quantity at all: we cannot book
+        # it, and must not treat it as unfilled (a retry would sell twice).
+        # Keep it pending so reconciliation keeps asking and it stays visible.
+        terminal = False
+    if status == "FILLED" and filled > 0:
+        outcome = OUTCOME_FILLED
+    elif filled > 0:
+        outcome = OUTCOME_PARTIAL
+    elif terminal:
+        outcome = OUTCOME_FAILED
+    else:
+        outcome = OUTCOME_PENDING
+    return {
+        "outcome": outcome,
+        "status": status or "UNKNOWN",
+        "filled_quantity": filled,
+        "average_price": avg,
+        "terminal": terminal,
+        "reject_reason": d.get("rejectReason"),
+        # found: Public returned this order (False when the lookup never
+        # got an answer, e.g. 404 or network error). Added for re-check R1/R5.
+        "found": bool(status),
+    }
+
+
+def get_order_outcome(order_id: str) -> dict[str, Any]:
+    """Poll GET /order/{order_id} until the order is terminal or polling
+    runs out. Returns classify_order() of the last body seen; PENDING with
+    0 filled if Public never answered."""
+    last = classify_order(None)
+    if requests is None or not order_id:
+        return last
+    account_id = auth.get_account_id()
+    if not account_id:
+        return last
+    url = f"{ORDER_URL_TMPL.format(account_id=account_id)}/{order_id}"
+    for attempt in range(FILL_POLL_ATTEMPTS):
+        if attempt > 0:
+            time.sleep(FILL_POLL_BACKOFF_SECONDS)
+        headers = auth.auth_headers(force_refresh=(attempt == 1))
+        if headers is None:
+            break
+        try:
+            resp = requests.get(url, headers=headers, timeout=15.0)
+        except requests.RequestException as e:
+            _print(f"order poll attempt {attempt+1} network error: {e}")
+            continue
+        if resp.status_code != 200:
+            _print(f"order poll attempt {attempt+1} status={resp.status_code}")
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            continue
+        last = classify_order(data)
+        if last["terminal"]:
+            break
+    return last
+
+
+def get_held_quantity(symbol: str) -> Optional[float]:
+    """Quantity of `symbol` the account holds, from portfolio v2.
+    0.0 when the account holds none; None when it can't be determined
+    (caller must treat None as 'unknown', never as 'zero' or 'plenty')."""
+    if requests is None or not symbol:
+        return None
+    account_id = auth.get_account_id()
+    if not account_id:
+        return None
+    headers = auth.auth_headers()
+    if headers is None:
+        return None
+    try:
+        resp = requests.get(
+            PORTFOLIO_URL_TMPL.format(account_id=account_id),
+            headers=headers,
+            timeout=PREFLIGHT_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        _print(f"portfolio fetch failed: {e!r}")
+        return None
+    if resp.status_code != 200:
+        _print(f"portfolio fetch status={resp.status_code}")
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    positions = (data or {}).get("positions")
+    if not isinstance(positions, list):
+        return None
+    total = 0.0
+    for p in positions:
+        inst = (p or {}).get("instrument") or {}
+        if str(inst.get("symbol") or "").upper() != symbol.upper():
+            continue
+        q = _to_float((p or {}).get("quantity"))
+        if q is None or not math.isfinite(q) or q < 0:
+            return None
+        total += q
+    return total
+
+
 def _extract_fill_price(data: dict[str, Any]) -> Optional[float]:
     """Scan a /order/{id} response dict for any known fill-price field.
     Top-level first, then a few common nested objects."""
@@ -733,6 +937,9 @@ __all__ = [
     "place_market_buy",
     "place_market_sell",
     "get_fill_price",
+    "get_order_outcome",
+    "classify_order",
+    "get_held_quantity",
     "deterministic_order_id",
     # Pre-trade safety
     "preflight_single_leg",

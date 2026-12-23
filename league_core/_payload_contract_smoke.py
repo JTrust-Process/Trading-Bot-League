@@ -174,7 +174,7 @@ def test_league_core_equities() -> None:
     sell = equities._build_payload("oid-sell", "SELL", "qqq", quantity=1.5)
     assert_common("equity SELL", sell, inst_type="EQUITY", side="SELL",
                   money_key="quantity", absent_money_key="amount")
-    check("equity SELL: quantity is 8dp string", sell["quantity"] == "1.50000000",
+    check("equity SELL: quantity is 5dp string", sell["quantity"] == "1.50000",
           f"got {sell['quantity']!r}")
 
     # Deterministic order id — this is what makes a same-minute duplicate

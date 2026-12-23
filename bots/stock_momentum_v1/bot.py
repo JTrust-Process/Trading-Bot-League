@@ -5,7 +5,7 @@ import csv
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, date
-from typing import Optional, Dict, Any, List, cast
+from typing import Optional, Dict, Any, List, Tuple, cast
 
 import requests
 from dotenv import load_dotenv
@@ -60,7 +60,31 @@ class PreTradeBlocked(Exception):
     """
 
 NY_TZ = ZoneInfo("America/New_York")
-STATE_FILE = "state.json"
+
+# Public rejects equity quantities with more than 5 decimals (HTTP 400,
+# observed 2026-12-22 20:17Z on live sells). Round DOWN so an
+# exit never asks for more shares than are held. Fixed 2026-12-22.
+EQUITY_QTY_DECIMALS = 5
+
+
+def format_equity_quantity(quantity: float) -> Optional[str]:
+    """`quantity` rounded DOWN to 5 decimals as a string; None if that is not > 0."""
+    from decimal import Decimal, InvalidOperation, ROUND_DOWN
+    try:
+        q = Decimal(str(float(quantity)))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if not q.is_finite():
+        return None
+    q = q.quantize(Decimal(1).scaleb(-EQUITY_QTY_DECIMALS), rounding=ROUND_DOWN)
+    if q <= 0:
+        return None
+    return f"{q:.{EQUITY_QTY_DECIMALS}f}"
+
+# FIXED 2026-12-22. Was the bare relative name "state.json", shared with
+# crypto_ema_atr_v1 (same process, cwd /app on Fly), so the two bots
+# overwrote each other's file. Anchored next to this bot instead.
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
 STOP_FILE = "STOP.txt"
 
 # Supabase client — initialized after load_dotenv() in main()
@@ -451,8 +475,13 @@ def log_trade(
     pnl_usd: Optional[float],
     amount_usd: Optional[float] = None,
     strategy: str = "default",
+    order_id: Optional[str] = None,
 ) -> None:
-    """Write a trade event to Supabase. Never crashes the bot."""
+    """Write a trade event to Supabase. Never crashes the bot.
+
+    order_id (round 3d, reviewer P3) is Public's order id, passed on the
+    FIRST booking of an order only. It goes to the League's bot_trades row,
+    which is how a recovered order is recognised as already booked."""
     global supabase
     if supabase is None:
         print_status("SUPABASE_SKIP", "client not initialized")
@@ -491,6 +520,7 @@ def log_trade(
             pnl_pct=(None if is_buy else pnl_pct),
             strategy=strategy,
             is_paper=False,  # this code path only runs in live mode (asserted in main())
+            order_id=order_id or None,
             metadata=({"pre_trade": pre_trade} if pre_trade else None),
         )
     except Exception:
@@ -551,6 +581,114 @@ def get_open_position(symbol: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def read_open_position_row(symbol: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """(read_ok, row). Unlike get_open_position, a failed read is told apart
+    from "no open row": (False, None) means the bot cannot know what it owns."""
+    global supabase
+    if supabase is None:
+        return False, None
+    try:
+        result = supabase.table("positions").select("*").eq("symbol", symbol).eq("status", "open").execute()
+        rows = result.data or []
+        return True, (cast(Dict[str, Any], rows[0]) if rows else None)
+    except Exception as e:
+        print_status("POSITIONS_ERROR", f"read failed for {symbol}: {e}")
+        return False, None
+
+
+# Round 3 (2026-12-23): the bot sells only what its own records say it bought.
+# Public reports one holding per symbol for the whole account, including any
+# shares the owner bought by hand. Selling the broker's quantity sold those
+# too.
+#
+# Round 3b (reviewer N1): ONE source: the open row in the positions ledger.
+# Its quantity is set on a fill, lowered on a partial sale, and gone when
+# the row closes. Saved state never revives it (round 3 also trusted a
+# state copy, which outlived the closed row and sold the owner's shares).
+# When a ledger write that should lower or close the record fails, the
+# symbol is blocked (state "ledger_blocked") and the bot sells none of it
+# until a person checks the row against Public and clears the flag.
+_LEDGER_BLOCKED: Dict[str, str] = {}
+
+
+def _block_symbol(symbol: str, why: str) -> None:
+    _LEDGER_BLOCKED[symbol] = f"{utcnow().isoformat()} {why}"
+    print_status("LEDGER_BLOCKED", f"{symbol}: {why}")
+    try:
+        monitor.log_error("ledger_blocked", RuntimeError(f"{symbol}: {why}"), symbol=symbol,
+                          severity="critical")
+    except Exception:
+        pass
+
+
+def bot_owned_quantity(symbol: str, sstate: Dict[str, Any]) -> Tuple[str, float]:
+    """("ok", qty) from the open ledger row; ("none", 0) when there is no
+    open row (the bot owns nothing, whatever saved state says);
+    ("unreadable", 0) when the ledger cannot be read or the symbol is
+    blocked after a failed ledger write."""
+    if sstate.get("ledger_blocked") or symbol in _LEDGER_BLOCKED:
+        return "unreadable", 0.0
+    ok, row = read_open_position_row(symbol)
+    if not ok:
+        return "unreadable", 0.0
+    q = _pos_finite(row.get("quantity")) if row else 0.0
+    if q <= 0:
+        return "none", 0.0
+    if str(row.get("strategy") or "").startswith("dry_run:") and not get_env_bool("DRY_RUN", False):
+        # Round 3d: a dry-run row records no real purchase.
+        print_status("DRY_RUN_ROW_IGNORED", f"{symbol}: open row was written by a dry run")
+        return "none", 0.0
+    return "ok", q
+
+
+def rescale_baselines(sstate: Dict[str, Any], qty: float, account_qty: float) -> None:
+    """Round 3b (reviewer N3). peak_value and day_start_value are dollar
+    figures for a quantity. When the managed quantity changes without a
+    price move (a partial sale, or the first run after round 3 narrowed a
+    mixed holding to the bot's part), scale them to the new quantity, so a
+    smaller position is not read as a drawdown or a daily loss.
+    baseline_qty records the quantity they were measured on; without it
+    (state from before round 3b) they were for the whole account holding."""
+    bq = _pos_finite(sstate.get("baseline_qty"))
+    if abs(bq - qty) <= 1e-9:
+        return
+    base = bq if bq > 0 else (account_qty or qty)
+    f = qty / base if base > 0 else 1.0
+    for k in ("peak_value", "day_start_value"):
+        if _pos_finite(sstate.get(k)) > 0:
+            sstate[k] = float(sstate[k]) * f
+    sstate["baseline_qty"] = qty
+
+
+def reduce_recorded_quantity(symbol: str, sstate: Dict[str, Any], sold: float) -> None:
+    """A SELL filled `sold` shares but the position stays open: lower the
+    ledger row so the next exit cannot sell the owner's shares instead."""
+    if sold <= 0:
+        return
+    ok, row = read_open_position_row(symbol)
+    if not ok:
+        _block_symbol(symbol, f"sold {sold} but the ledger could not be read to lower it")
+        return
+    if not row:
+        return
+    left = max(0.0, round(_pos_finite(row.get("quantity")) - sold, 8))
+    try:
+        supabase.table("positions").update({
+            "quantity": left, "updated_at": utcnow().isoformat(),
+        }).eq("symbol", symbol).eq("status", "open").execute()
+    except Exception as e:
+        _block_symbol(symbol, f"sold {sold} but lowering the ledger quantity failed: {e}")
+
+
+def _notify_sell_safe(*args: Any) -> None:
+    """Round 3c (reviewer P2): the ledger row is closed first; a failing
+    notification afterwards must not stop the run or reopen anything."""
+    try:
+        notify_sell(*args)
+    except Exception as e:
+        print_status("NOTIFY_ERROR", f"sell notification failed: {e}")
+
+
 def close_position(
     symbol: str,
     exit_price: float,
@@ -561,6 +699,7 @@ def close_position(
     """Mark a position as closed in Supabase. Never crashes the bot."""
     global supabase
     if supabase is None:
+        _block_symbol(symbol, f"position sold ({reason}) but there is no ledger to close")
         return
     try:
         supabase.table("positions").update({
@@ -574,6 +713,7 @@ def close_position(
         }).eq("symbol", symbol).eq("status", "open").execute()
     except Exception as e:
         print_status("POSITIONS_ERROR", f"close failed for {symbol}: {e}")
+        _block_symbol(symbol, f"position sold ({reason}) but closing the ledger row failed: {e}")
 
 
 
@@ -692,12 +832,18 @@ def load_state() -> Dict[str, Any]:
                     if sym and isinstance(raw_state, dict):
                         symbols_state[sym] = raw_state
                 if symbols_state:
-                    return {"symbols": symbols_state}
+                    state = {"symbols": symbols_state}
+                    _merge_file_pending_orders(state)
+                    return state
         except Exception as e:
             print_status("STATE_LOAD_SUPABASE_ERROR", str(e))
             # fall through
 
     # 2. Local file fallback
+    return _load_state_file()
+
+
+def _load_state_file() -> Dict[str, Any]:
     if not os.path.exists(STATE_FILE):
         return {"symbols": {}}
     try:
@@ -710,13 +856,49 @@ def load_state() -> Dict[str, Any]:
         return {"symbols": {}}
 
 
-def save_state(state: Dict[str, Any]) -> None:
+def _merge_file_pending_orders(state: Dict[str, Any]) -> None:
+    """Re-check R4 (2026-12-23). A working order is recorded in BOTH the local
+    file and the bot_state mirror. When the mirror write failed, the mirror
+    returned an older row without the order and the next run sold again (3
+    runs, 3 SELLs of the same stop-loss). A pending order known to either
+    copy is kept: the newer one wins when both have one."""
+    file_syms = (_load_state_file().get("symbols") or {})
+    for sym, fs in file_syms.items():
+        if isinstance(fs, dict) and fs.get("ledger_blocked"):
+            # Round 3b: a block known to either copy is kept.
+            state["symbols"].setdefault(sym, {}).setdefault("ledger_blocked", fs["ledger_blocked"])
+        fp = fs.get("pending_order") if isinstance(fs, dict) else None
+        if not isinstance(fp, dict) or not fp.get("order_id"):
+            continue
+        ss = state["symbols"].setdefault(sym, {})
+        sp = ss.get("pending_order")
+        if not isinstance(sp, dict) or not sp.get("order_id") or \
+                str(fp.get("submitted_at") or "") > str(sp.get("submitted_at") or ""):
+            ss["pending_order"] = fp
+            print_status("STATE_PENDING_FROM_FILE", f"{sym} order={fp.get('order_id')}")
+
+
+_LAST_SAVE: Dict[str, bool] = {"mirror": False}
+
+
+def save_state(state: Dict[str, Any]) -> bool:
     """
     Persist state to BOTH the local file (handy for local dev) AND Supabase
     (the only source that survives a fresh GHA runner). Failures on either
     side are logged but never crash the bot.
+
+    Re-check R4: when a working order is in state and NEITHER copy could be
+    written, the next run cannot know the order exists and may sell again.
+    That is reported as a critical error so the run is failed and alerts.
     """
     global supabase
+    # Round 3b: a ledger block raised this run is kept in state (both copies)
+    # until a person clears it.
+    for _sym, _why in list(_LEDGER_BLOCKED.items()):
+        state.setdefault("symbols", {}).setdefault(_sym, {})["ledger_blocked"] = _why
+    _LEDGER_BLOCKED.clear()
+    file_ok = True
+    mirror_ok = supabase is not None
 
     # Local file (best-effort — directory may be read-only in some envs)
     try:
@@ -725,11 +907,32 @@ def save_state(state: Dict[str, Any]) -> None:
             json.dump(state, f, indent=2, sort_keys=True)
         os.replace(tmp, STATE_FILE)
     except Exception as e:
+        file_ok = False
         print_status("STATE_SAVE_FILE_ERROR", str(e))
 
-    # Supabase mirror
+    try:
+        mirror_ok = _save_state_mirror(state) and mirror_ok
+        _LAST_SAVE["mirror"] = bool(mirror_ok)
+    finally:
+        pending = [sym for sym, ss in (state.get("symbols") or {}).items()
+                   if isinstance(ss, dict) and isinstance(ss.get("pending_order"), dict)]
+        if pending and not file_ok and not mirror_ok:
+            msg = (f"working order(s) for {pending} could not be saved anywhere; "
+                   f"the next run may not see them. Check Public before it runs.")
+            print_status("STATE_PENDING_NOT_SAVED", msg)
+            try:
+                monitor.log_error("pending_order_not_saved", RuntimeError(msg),
+                                  severity="critical")
+            except Exception:
+                pass
+    return file_ok or mirror_ok
+
+
+def _save_state_mirror(state: Dict[str, Any]) -> bool:
+    """Write the bot_state mirror. True when written."""
+    global supabase
     if supabase is None:
-        return
+        return False
     try:
         symbols_state: Dict[str, Any] = state.get("symbols", {}) or {}
         rows = [
@@ -743,8 +946,10 @@ def save_state(state: Dict[str, Any]) -> None:
         ]
         if rows:
             supabase.table("bot_state").upsert(rows, on_conflict="symbol").execute()
+        return True
     except Exception as e:
         print_status("STATE_SAVE_SUPABASE_ERROR", str(e))
+        return False
 
 
 def sym_state(state: Dict[str, Any], symbol: str) -> Dict[str, Any]:
@@ -914,11 +1119,50 @@ class PublicAuth:
 # -----------------------------
 # Public API Client
 # -----------------------------
+# Round 3 (2026-12-23): explicit, expected account only. Identical copies live
+# in league_core/public_api/auth.py, bots/stock_momentum_v1/bot.py and
+# bots/crypto_ema_atr_v1/crypto_bot/exchange/public_api.py (the bots also run
+# standalone); league_core/_account_guard_smoke.py checks they agree.
+def select_trading_account(accounts, pinned, no_bot_csv):
+    """Pure. (account_id, "") when allowed, else (None, reason). Never falls
+    back to the first account. Rules: PUBLIC_ACCOUNT_ID set; account list
+    readable; pin in it; pin not in PUBLIC_ACCOUNT_IDS_NO_BOT (accounts no bot
+    may trade or count, e.g. one run by another app); when the key sees more
+    than one account, PUBLIC_ACCOUNT_IDS_NO_BOT must be set, so the accounts
+    to leave alone are stated, not assumed; account type, when reported, is
+    BROKERAGE."""
+    pinned = (pinned or "").strip()
+    no_bot = {x.strip() for x in (no_bot_csv or "").split(",") if x.strip()}
+    if not pinned:
+        return None, "PUBLIC_ACCOUNT_ID is not set; no fallback to the first account"
+    if pinned in no_bot:
+        return None, "PUBLIC_ACCOUNT_ID is listed in PUBLIC_ACCOUNT_IDS_NO_BOT"
+    if accounts is None:
+        return None, "account list could not be read, so the pinned account is unverified"
+    accts = [a for a in accounts if isinstance(a, dict)]
+    match = [a for a in accts if str(a.get("accountId") or "") == pinned]
+    if not match:
+        return None, "PUBLIC_ACCOUNT_ID is not in this key's account list"
+    if len(accts) > 1 and not no_bot:
+        return None, ("this key sees several accounts and PUBLIC_ACCOUNT_IDS_NO_BOT is "
+                      "not set; list the accounts no bot may touch")
+    atype = str(match[0].get("accountType") or "").upper()
+    if atype and atype != "BROKERAGE":
+        return None, f"PUBLIC_ACCOUNT_ID is a {atype} account, not BROKERAGE"
+    return pinned, ""
+
+
 class PublicClient:
     def __init__(self, auth: PublicAuth, log_file: str, *, dry_run: bool = False):
         self.auth = auth
         self.log_file = log_file
         self.dry_run = dry_run
+        # Round 3c (reviewer P1): set by run_live_cycle. on_submit(side, symbol,
+        # order_id, payload) records and SAVES the order as pending before the
+        # POST; it raises if it cannot, and then nothing is sent.
+        # on_refused(symbol, order_id) drops it after a definite 4xx refusal.
+        self.on_submit = None
+        self.on_refused = None
         self._account_id: Optional[str] = None
 
     def get_account_id(self) -> str:
@@ -932,11 +1176,9 @@ class PublicClient:
         and a newly-opened empty account can shadow the real one, causing the
         bot to read equity=0 / positions=[] and silently skip every TP/SL.
 
-        Resolution order:
-          1. PUBLIC_ACCOUNT_ID env var (preferred — explicit pin).
-          2. The only BROKERAGE account, if exactly one exists.
-          3. accounts[0] as a last-resort fallback (with a loud warning if
-             more than one account was returned).
+        Round 3 (2026-12-23): only the explicitly pinned PUBLIC_ACCOUNT_ID,
+        checked by select_trading_account. No sole-brokerage or accounts[0]
+        fallback; anything else raises and no order is placed.
         """
         if self._account_id:
             return self._account_id
@@ -964,56 +1206,17 @@ class PublicClient:
             for a in accounts
         )
 
+        # Round 3 (2026-12-23): explicit, expected account only; no
+        # sole-brokerage or accounts[0] fallback. See select_trading_account.
         pinned = (os.environ.get("PUBLIC_ACCOUNT_ID") or "").strip()
-        chosen: Optional[dict[str, Any]] = None
-        selection_reason = ""
-
-        if pinned:
-            for a in accounts:
-                if str(a.get("accountId") or "") == pinned:
-                    chosen = a
-                    selection_reason = "env:PUBLIC_ACCOUNT_ID"
-                    break
-            if chosen is None:
-                # Pin set but not found — refuse to fall back silently. A bad
-                # pin would otherwise put us back into the original failure
-                # mode (wrong account, empty portfolio, no exits firing).
-                append_log(
-                    self.log_file, "ACCOUNT_PIN_NOT_FOUND",
-                    details=f"PUBLIC_ACCOUNT_ID={_mask(pinned)} not in accounts=[{summary}]",
-                )
-                raise RuntimeError(
-                    f"PUBLIC_ACCOUNT_ID={_mask(pinned)} did not match any "
-                    f"account returned by Public. Available: [{summary}]"
-                )
-
-        if chosen is None:
-            brokerage = [a for a in accounts if str(a.get("accountType") or "").upper() == "BROKERAGE"]
-            if len(brokerage) == 1:
-                chosen = brokerage[0]
-                selection_reason = "sole-brokerage"
-            elif len(accounts) == 1:
-                chosen = accounts[0]
-                selection_reason = "sole-account"
-
-        if chosen is None:
-            # Multiple accounts and no pin — fall back to [0] but make the
-            # ambiguity extremely visible so the user knows to set the env var.
-            chosen = accounts[0]
-            selection_reason = "fallback-index-0-AMBIGUOUS"
-            append_log(
-                self.log_file, "ACCOUNT_AMBIGUOUS",
-                details=(
-                    f"{len(accounts)} accounts returned and PUBLIC_ACCOUNT_ID "
-                    f"not set; defaulting to [0]. Set PUBLIC_ACCOUNT_ID to one of: "
-                    f"[{summary}]"
-                ),
-            )
-            print_status(
-                "ACCOUNT_AMBIGUOUS",
-                f"{len(accounts)} accounts; defaulting to [0]. "
-                f"Set PUBLIC_ACCOUNT_ID. Available: [{summary}]",
-            )
+        acct, why = select_trading_account(accounts, pinned,
+                                           os.environ.get("PUBLIC_ACCOUNT_IDS_NO_BOT"))
+        if not acct:
+            append_log(self.log_file, "ACCOUNT_REFUSED",
+                       details=f"{why}; accounts=[{summary}]")
+            raise RuntimeError(f"Refusing to trade: {why}. Available: [{summary}]")
+        chosen = next(a for a in accounts if str(a.get("accountId") or "") == acct)
+        selection_reason = "env:PUBLIC_ACCOUNT_ID"
 
         self._account_id = str(chosen["accountId"])
         append_log(
@@ -1144,7 +1347,7 @@ class PublicClient:
         if amount_usd is not None:
             payload["amount"] = f"{round(float(amount_usd), 2):.2f}"
         if quantity is not None:
-            payload["quantity"] = f"{float(quantity):.8f}"
+            payload["quantity"] = format_equity_quantity(quantity)
 
         try:
             resp = requests.post(
@@ -1296,16 +1499,7 @@ class PublicClient:
         # position, no trade row. Runs AFTER the dry_run short-circuit so
         # dry runs stay offline.
         self.pre_trade_check_buy(symbol, notional)
-        resp = requests.post(
-            ORDER_URL_TMPL.format(accountId=account_id),
-            headers={**self.auth.auth_headers(), "Content-Type": "application/json"},
-            json=payload,
-            timeout=30,
-        )
-        if not resp.ok:
-            print_status("ORDER_RESPONSE_ERROR", f"BUY {symbol} status={resp.status_code} body={resp.text[:500]}")
-        resp.raise_for_status()
-        return {"orderId": order_id, "response": resp.json()}
+        return self._submit_order(account_id, payload, "BUY", symbol)
 
     def get_fill_price(self, order_id: str, log_file: str = "") -> Optional[float]:
         """
@@ -1391,9 +1585,85 @@ class PublicClient:
         print_status("FILL_PRICE_UNKNOWN", f"order={order_id} — using estimated price")
         return None
 
+    def get_order_outcome(self, order_id: str) -> Dict[str, Any]:
+        """Poll GET /order/{order_id} until terminal or 4 attempts (2s apart).
+        Returns classify_order() of the last body; pending if none."""
+        last = classify_order(None)
+        if not order_id:
+            return last
+        account_id = self.get_account_id()
+        url = f"{ORDER_URL_TMPL.format(accountId=account_id)}/{order_id}"
+        for attempt in range(4):
+            if attempt > 0:
+                time.sleep(2)
+            try:
+                resp = requests.get(url, headers=self.auth.auth_headers(), timeout=15)
+            except Exception as e:  # noqa: BLE001
+                print_status("ORDER_POLL_EXCEPTION", f"order={order_id} attempt={attempt+1} err={e}")
+                continue
+            if resp.status_code != 200:
+                print_status("ORDER_POLL_ERROR", f"order={order_id} status={resp.status_code} attempt={attempt+1}")
+                continue
+            try:
+                data = resp.json()
+            except Exception:  # noqa: BLE001
+                continue
+            last = classify_order(data)
+            if last["terminal"]:
+                break
+        return last
+
+    def _submit_order(self, account_id: str, payload: Dict[str, Any], side: str,
+                      symbol: str) -> Dict[str, Any]:
+        """POST one order. A definite refusal (4xx other than 408) raises as
+        before. When the answer is lost (network error, timeout, 408, 5xx,
+        unreadable 2xx) Public may still have accepted the order, so it
+        returns the orderId with submission_unknown=True instead of raising:
+        confirm_sell/confirm_buy then look the order up, and an order Public
+        cannot find yet is recorded as working (never resent; it escalates
+        after PENDING_LOOKUP_FAILURES_ESCALATE runs). Round 3, reviewer B4/B5."""
+        order_id = str(payload["orderId"])
+        on_submit = getattr(self, "on_submit", None)
+        if on_submit is not None:
+            on_submit(side, symbol, order_id, payload)
+        why = ""
+        try:
+            resp = requests.post(
+                ORDER_URL_TMPL.format(accountId=account_id),
+                headers={**self.auth.auth_headers(), "Content-Type": "application/json"},
+                json=payload,
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            why = f"no answer ({type(e).__name__})"
+        else:
+            if resp.status_code == 408 or resp.status_code >= 500:
+                why = f"HTTP {resp.status_code}"
+            elif not resp.ok:
+                print_status("ORDER_RESPONSE_ERROR",
+                             f"{side} {symbol} status={resp.status_code} body={resp.text[:500]}")
+                on_refused = getattr(self, "on_refused", None)
+                if on_refused is not None:
+                    on_refused(symbol, order_id)
+                resp.raise_for_status()
+            else:
+                try:
+                    return {"orderId": order_id, "response": resp.json()}
+                except ValueError:
+                    why = "unreadable 2xx answer"
+        print_status("ORDER_SUBMISSION_UNKNOWN",
+                     f"{side} {symbol} order={order_id}: {why}; looking it up, not resending")
+        monitor.log_error("order_submission_unknown",
+                          RuntimeError(f"{side} {order_id}: {why}"), symbol=symbol,
+                          severity="warning")
+        return {"orderId": order_id, "response": None, "submission_unknown": True}
+
     def place_market_sell_quantity(self, symbol: str, quantity: float) -> Dict[str, Any]:
         if quantity <= 0:
             raise ValueError("quantity must be > 0")
+        qty_str = format_equity_quantity(quantity)
+        if qty_str is None:
+            raise ValueError(f"quantity {quantity!r} rounds to 0 at {EQUITY_QTY_DECIMALS} decimals")
         account_id = self.get_account_id()
         order_id = self.deterministic_order_id(account_id, "SELL", symbol)
         payload: Dict[str, Any] = {
@@ -1402,7 +1672,7 @@ class PublicClient:
             "orderSide": "SELL",
             "orderType": "MARKET",
             "expiration": {"timeInForce": "DAY"},
-            "quantity": f"{quantity:.8f}",
+            "quantity": qty_str,
         }
         if self.dry_run:
             return {"orderId": order_id, "response": {"dry_run": True, "payload": payload}}
@@ -1410,16 +1680,346 @@ class PublicClient:
         # serves the DAILY_LOSS_LIMIT and MAX_DRAWDOWN kill switches plus
         # stop-loss and take-profit exits; an exit must always be attempted.
         self.log_preflight_sell(symbol, quantity)
-        resp = requests.post(
-            ORDER_URL_TMPL.format(accountId=account_id),
-            headers={**self.auth.auth_headers(), "Content-Type": "application/json"},
-            json=payload,
-            timeout=30,
-        )
-        if not resp.ok:
-            print_status("ORDER_RESPONSE_ERROR", f"SELL {symbol} status={resp.status_code} body={resp.text[:500]}")
-        resp.raise_for_status()
-        return {"orderId": order_id, "response": resp.json()}
+        return self._submit_order(account_id, payload, "SELL", symbol)
+
+
+# -----------------------------
+# Order outcome (added 2026-12-23, review F2)
+# -----------------------------
+# Public's place-order docs: a 200 "confirms submission, not execution".
+# The bot used to book every accepted SELL as a completed exit (trade row
+# with PnL, position closed, entry state cleared) and every accepted BUY as
+# a fill. A sell Public then rejected left the shares held but forgotten.
+# Exits and entries are now booked only from the order's outcome:
+#   filled  -> booked as before, at Public's average price
+#   partial -> the filled part is booked as a trade; position stays open
+#   failed  -> nothing booked; ORDER_NOT_FILLED, counted as an error
+#   pending -> nothing booked yet; sstate["pending_order"] records it,
+#              reconcile_pending_orders() resolves it next cycle, and both
+#              the exit and the entry loop leave that symbol alone meanwhile.
+
+ORDER_TERMINAL_STATUSES = frozenset({
+    "FILLED", "CANCELLED", "QUEUED_CANCELLED", "REJECTED", "EXPIRED", "REPLACED",
+})
+_FILL_PRICE_KEYS = ("averagePrice", "avgFillPrice", "fillPrice", "averageFillPrice",
+                    "filledPrice", "executedPrice", "avgPrice")
+_ENTRY_STATE_KEYS = ("entry_price", "entry_amount", "entry_day", "entry_date",
+                     "entry_qty", "peak_value", "day_start_value", "baseline_qty")
+
+
+def _pos_finite(v: Any) -> float:
+    try:
+        f = float(str(v))
+    except Exception:
+        return 0.0
+    return f if f == f and f not in (float("inf"),) and f > 0 else 0.0
+
+
+def classify_order(data: Any) -> Dict[str, Any]:
+    """Pure: one GET /order/{id} body -> outcome dict. Mirrors
+    league_core.public_api.equities.classify_order. Unparseable -> pending."""
+    d: Dict[str, Any] = data if isinstance(data, dict) else {}
+    status = str(d.get("status") or d.get("orderStatus") or "").upper()
+    filled = _pos_finite(d.get("filledQuantity"))
+    if status == "FILLED" and filled <= 0:
+        filled = _pos_finite(d.get("quantity"))
+    avg: Optional[float] = None
+    if filled > 0:
+        for k in _FILL_PRICE_KEYS:
+            p = _pos_finite(d.get(k))
+            if p > 0:
+                avg = p
+                break
+    terminal = status in ORDER_TERMINAL_STATUSES
+    if status == "FILLED" and filled <= 0:
+        terminal = False  # FILLED with no quantity: never treat as unfilled
+    if status == "FILLED" and filled > 0:
+        outcome = "filled"
+    elif filled > 0:
+        outcome = "partial"
+    elif terminal:
+        outcome = "failed"
+    else:
+        outcome = "pending"
+    return {"outcome": outcome, "status": status or "UNKNOWN",
+            "filled_quantity": filled, "average_price": avg,
+            "terminal": terminal, "reject_reason": d.get("rejectReason"),
+            "found": bool(status)}
+
+
+# Re-check R5 (2026-12-23): a working order Public cannot find, or one that
+# stays working for days, used to block its symbol (including the stop-loss)
+# with a warning every run and no limit. Waiting stays the rule (resubmitting
+# could sell twice; cancelling is a person's call), but after
+# PENDING_LOOKUP_FAILURES_ESCALATE consecutive runs without Public finding the
+# order (default 3) or PENDING_ORDER_ESCALATE_HOURS since submission (default
+# 72, covering a long weekend) the run logs a CRITICAL "order_stuck" error, so
+# it is failed and the health monitor alerts a person.
+PENDING_LOOKUP_FAILURES_ESCALATE = int(float(os.getenv("PENDING_LOOKUP_FAILURES_ESCALATE", "3") or 3))
+PENDING_ORDER_ESCALATE_HOURS = float(os.getenv("PENDING_ORDER_ESCALATE_HOURS", "72") or 72)
+
+
+def _pending_stuck(p: Dict[str, Any]) -> Optional[str]:
+    if int(p.get("lookup_failures") or 0) >= PENDING_LOOKUP_FAILURES_ESCALATE:
+        return f"Public could not find the order on {p['lookup_failures']} consecutive runs"
+    try:
+        since = datetime.fromisoformat(str(p.get("submitted_at"))).replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return None
+    hours = (utcnow().replace(tzinfo=None) - since).total_seconds() / 3600.0
+    if hours >= PENDING_ORDER_ESCALATE_HOURS:
+        return f"order still working after {hours:.0f} hours"
+    return None
+
+
+def _drop_presubmit(sstate: Dict[str, Any], order_id: str) -> None:
+    """Round 3c: the record saved before the POST is resolved here."""
+    p = sstate.get("pending_order")
+    if isinstance(p, dict) and str(p.get("order_id")) == str(order_id):
+        sstate.pop("pending_order", None)
+
+
+def presubmit_hooks(client: "PublicClient", state: Dict[str, Any]) -> None:
+    """Round 3c (reviewer P1): record each live order as pending and save
+    state BEFORE the POST. A run that dies after the POST leaves the order
+    in state, so the next run looks it up (reconcile_pending_orders)
+    instead of sending another. If neither state copy can be written,
+    nothing is sent (the caller's per-order error handling skips it)."""
+    def on_submit(side: str, sym: str, order_id: str, payload: Dict[str, Any]) -> None:
+        ss = sym_state(state, sym)
+        ss["pending_order"] = {
+            "order_id": order_id, "side": side,
+            "qty": _pos_finite(payload.get("quantity")) or None,
+            "amount": _pos_finite(payload.get("amount")) or None,
+            "strategy": "presubmit", "filled_booked": 0.0,
+            "entry_price": ss.get("entry_price"),
+            "submitted_at": utcnow().isoformat(), "cooldown_days": None,
+            "lookup_failures": 0,
+        }
+        _LAST_SAVE["mirror"] = False
+        saved = save_state(state)
+        if saved and supabase is not None and not _LAST_SAVE["mirror"]:
+            # Round 3d: on Fly the local file is lost when the machine
+            # restarts and the restarted run reads the bot_state mirror, so
+            # the pre-send record must reach the mirror whenever there is one.
+            saved = False
+        if not saved:
+            ss.pop("pending_order", None)
+            raise RuntimeError(f"{side} {sym}: order record could not be saved; not sent")
+
+    def on_refused(sym: str, order_id: str) -> None:
+        _drop_presubmit(sym_state(state, sym), order_id)
+        save_state(state)
+
+    client.on_submit = on_submit
+    client.on_refused = on_refused
+
+
+def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
+                      qty: Optional[float], amount: Optional[float], strategy: str,
+                      log_file: str, sstate: Dict[str, Any],
+                      entry_price: Optional[float],
+                      cooldown_days: Optional[int] = None) -> None:
+    """Book the filled part (if any) and record a non-FILLED order.
+
+    cooldown_days: set by the loss exits (daily_loss_limit, max_drawdown,
+    dynamic_sl). It travels with a working order so the cooldown is applied
+    when the order fills later, not only when it fills at once (re-check R2)."""
+    if o["terminal"]:
+        _drop_presubmit(sstate, order_id)
+    filled = float(o["filled_quantity"] or 0.0)
+    price = o["average_price"]
+    booked = 0.0
+    if filled > 0 and price:
+        booked = filled
+        if side == "SELL":
+            pnl_pct = ((price - entry_price) / entry_price) if entry_price else None
+            pnl_usd = ((price - entry_price) * filled) if entry_price else None
+            log_trade(symbol=sym, side="SELL", entry_price=entry_price, exit_price=price,
+                      pnl_pct=pnl_pct, pnl_usd=pnl_usd, amount_usd=filled * price,
+                      strategy=f"{strategy}_partial", order_id=order_id)
+        else:
+            log_trade(symbol=sym, side="BUY", entry_price=price, exit_price=None,
+                      pnl_pct=None, pnl_usd=None, amount_usd=filled * price,
+                      strategy=f"{strategy}_partial", order_id=order_id)
+    event = {"partial": "ORDER_PARTIAL", "failed": "ORDER_NOT_FILLED"}.get(
+        o["outcome"], "ORDER_PENDING")
+    if not o["terminal"]:
+        sstate["pending_order"] = {
+            "order_id": order_id, "side": side, "qty": qty, "amount": amount,
+            "strategy": strategy, "filled_booked": booked,
+            "entry_price": entry_price, "submitted_at": utcnow().isoformat(),
+            "cooldown_days": cooldown_days,
+            "lookup_failures": 0 if o.get("found") else 1,
+        }
+    if side == "SELL" and booked > 0:
+        reduce_recorded_quantity(sym, sstate, booked)
+    if o["terminal"] and side == "SELL" and booked > 0 and cooldown_days:
+        # A loss exit that partly filled before it ended: the shares sold at
+        # a loss, so the cooldown applies as it would for a full fill (R2).
+        trigger_cooldown(sstate, int(cooldown_days))
+    elif side == "BUY" and booked > 0 and price:
+        # Re-check R3: a BUY that partly filled and then ended (cancelled,
+        # expired) left shares held with a trade booked but no position row,
+        # entry price or entry date, so no stop-loss or hold rule knew them.
+        # Track the filled part as the open position.
+        sstate["entry_price"] = price
+        sstate["entry_amount"] = booked * price
+        sstate["entry_date"] = today_key_et()
+        upsert_open_position(sym, price, today_key_et(), booked, booked * price,
+                             strategy, estimated=False)
+    details = (f"{side} order={order_id} status={o['status']} filled={filled} "
+               f"booked={booked} reason={o.get('reject_reason')}")
+    append_log(log_file, event, symbol=sym, side=side, order_id=order_id,
+               status=o["status"], details=details)
+    print_status(event, f"{sym} {details}")
+    monitor.log_event(event, symbol=sym, metadata={
+        "side": side, "order_id": order_id, "status": o["status"],
+        "filled": filled, "strategy": strategy})
+    monitor.log_error(f"order_{o['outcome']}", RuntimeError(details), symbol=sym,
+                      severity="warning")
+
+
+def confirm_sell(client: "PublicClient", result: Dict[str, Any], sym: str, qty: float,
+                 strategy: str, log_file: str, sstate: Dict[str, Any],
+                 entry_price: Optional[float] = None,
+                 cooldown_days: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """{"qty", "price"} when Public reports the SELL FILLED, else None (the
+    caller must then book nothing as closed)."""
+    if client.dry_run:
+        return {"qty": qty, "price": None}
+    order_id = str(result.get("orderId") or "")
+    o = client.get_order_outcome(order_id)
+    if o["outcome"] == "filled":
+        _drop_presubmit(sstate, order_id)
+        return {"qty": o["filled_quantity"], "price": o["average_price"]}
+    _order_not_filled(o, order_id, sym, "SELL", qty, None, strategy, log_file,
+                      sstate, entry_price, cooldown_days=cooldown_days)
+    return None
+
+
+def confirm_buy(client: "PublicClient", result: Dict[str, Any], sym: str,
+                amount_usd: float, strategy: str, log_file: str,
+                sstate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """{"qty", "price"} when Public reports the BUY FILLED, else None."""
+    if client.dry_run:
+        return {"qty": None, "price": None}
+    order_id = str(result.get("orderId") or "")
+    o = client.get_order_outcome(order_id)
+    if o["outcome"] == "filled":
+        _drop_presubmit(sstate, order_id)
+        return {"qty": o["filled_quantity"], "price": o["average_price"]}
+    _order_not_filled(o, order_id, sym, "BUY", None, amount_usd, strategy, log_file,
+                      sstate, None)
+    return None
+
+
+def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
+                             log_file: str) -> int:
+    """Resolve orders an earlier cycle left working. Returns how many are
+    still working; their symbols are skipped by the exit and entry loops."""
+    still = 0
+    for sym, ss in list((state.get("symbols") or {}).items()):
+        p = ss.get("pending_order") if isinstance(ss, dict) else None
+        if not isinstance(p, dict) or not p.get("order_id"):
+            continue
+        if client.dry_run:
+            ss.pop("pending_order", None)
+            continue
+        order_id = str(p["order_id"])
+        side = str(p.get("side") or "SELL").upper()
+        strategy = str(p.get("strategy") or "pending")
+        o = client.get_order_outcome(order_id)
+        filled = float(o["filled_quantity"] or 0.0)
+        booked = float(p.get("filled_booked") or 0.0)
+        price = o["average_price"]
+        entry = p.get("entry_price")
+        entry = float(entry) if entry else None
+        new = filled - booked
+        # Round 3d (reviewer P3): an order recorded before the POST (or a
+        # working order) can outlive its booking when the end-of-run state
+        # write failed or the run died after booking. If Public's order id
+        # is already in bot_trades, the trade log and its P&L are not
+        # written again; the ledger steps below are idempotent (closing a
+        # closed row does nothing, a BUY rewrites the same quantity), except
+        # lowering a row after a partial sale, which is left to a person.
+        already = False
+        if new > 1e-12 and booked <= 0:
+            rec = league_status.trade_recorded(order_id)
+            if rec is None:
+                p["lookup_failures"] = int(p.get("lookup_failures") or 0) + 1
+                append_log(log_file, "ORDER_BOOKING_UNKNOWN", symbol=sym, order_id=order_id,
+                           details=f"{side} filled={filled}: trade log unreadable; kept pending")
+                still += 1
+                continue
+            already = bool(rec)
+            if already:
+                append_log(log_file, "ORDER_ALREADY_BOOKED", symbol=sym, order_id=order_id,
+                           details=f"{side} filled={filled}: found in the trade log; not booked again")
+                print_status("ORDER_ALREADY_BOOKED", f"{sym} {side} {order_id}")
+        if new > 1e-12 and not price:
+            append_log(log_file, "ORDER_UNPRICED", symbol=sym, order_id=order_id,
+                       details=f"{side} filled={filled} with no price; kept pending")
+            still += 1
+            continue
+        if new > 1e-12:
+            first_id = order_id if booked <= 0 else None
+            if side == "SELL":
+                if not already:
+                    log_trade(symbol=sym, side="SELL", entry_price=entry, exit_price=price,
+                              pnl_pct=((price - entry) / entry) if entry else None,
+                              pnl_usd=((price - entry) * new) if entry else None,
+                              amount_usd=new * price, strategy=strategy, order_id=first_id)
+                if o["outcome"] != "filled":
+                    if already:
+                        _block_symbol(sym, f"partly filled SELL {order_id} was booked by an "
+                                           f"earlier run that did not save; check the row")
+                    else:
+                        reduce_recorded_quantity(sym, ss, new)
+            elif not already:
+                log_trade(symbol=sym, side="BUY", entry_price=price, exit_price=None,
+                          pnl_pct=None, pnl_usd=None, amount_usd=new * price,
+                          strategy=strategy, order_id=first_id)
+            p["filled_booked"] = filled
+        if not o["terminal"]:
+            p["lookup_failures"] = 0 if o.get("found") else int(p.get("lookup_failures") or 0) + 1
+            append_log(log_file, "ORDER_STILL_PENDING", symbol=sym, order_id=order_id,
+                       status=o["status"], details=f"{side} filled={filled}")
+            why = _pending_stuck(p)
+            if why:
+                msg = (f"{side} {order_id} status={o['status']}: {why}. Not resubmitted; "
+                       f"a person must check it at Public.")
+                append_log(log_file, "ORDER_STUCK", symbol=sym, order_id=order_id, details=msg)
+                print_status("ORDER_STUCK", f"{sym} {msg}")
+                monitor.log_error("order_stuck", RuntimeError(msg), symbol=sym, severity="critical")
+            else:
+                monitor.log_error("order_still_pending",
+                                  RuntimeError(f"{side} {order_id} status={o['status']} filled={filled}"),
+                                  symbol=sym, severity="warning")
+            still += 1
+            continue
+        ss.pop("pending_order", None)
+        append_log(log_file, "ORDER_RESOLVED", symbol=sym, side=side, order_id=order_id,
+                   status=o["status"], details=f"{side} filled={filled} price={price}")
+        print_status("ORDER_RESOLVED", f"{sym} {side} {o['status']} filled={filled}")
+        if side == "SELL" and filled > 0 and p.get("cooldown_days"):
+            # Re-check R2: a loss exit that filled late still starts the
+            # multi-day cooldown, exactly as an immediate fill does.
+            trigger_cooldown(ss, int(p["cooldown_days"]))
+        if side == "SELL" and o["outcome"] == "filled":
+            pnl_pct = ((price - entry) / entry) if (entry and price) else None
+            pnl_usd = ((price - entry) * filled) if (entry and price) else None
+            close_position(sym, price or 0.0, pnl_pct, pnl_usd, strategy)
+            for k in _ENTRY_STATE_KEYS:
+                ss.pop(k, None)
+            ss["halt_until_day_key_et"] = today_key_et()
+        elif side == "BUY" and filled > 0 and price:
+            ss["entry_price"] = price
+            ss["entry_amount"] = filled * price
+            ss["entry_date"] = today_key_et()
+            upsert_open_position(sym, price, today_key_et(), filled, filled * price,
+                                 strategy, estimated=False)
+    return still
 
 
 # -----------------------------
@@ -1731,6 +2331,13 @@ def run_live_cycle(
     trades_today = count_trades_today(log_file)
 
     state = load_state()
+    presubmit_hooks(client, state)  # round 3c: save each order before sending
+
+    # Resolve orders an earlier cycle left working BEFORE reading the
+    # portfolio, so fills since then are booked first (review F2).
+    pending_left = reconcile_pending_orders(client, state, log_file)
+    if pending_left:
+        print_status("ORDERS_PENDING", f"{pending_left} order(s) still working; those symbols are skipped")
 
     portfolio = client.get_portfolio_v2()
     total_equity = get_total_equity_usd(portfolio)
@@ -1768,17 +2375,55 @@ def run_live_cycle(
         if last_px is None:
             print_status("PRICE_FALLBACK", f"{sym} last_px=None from portfolio — pos keys={list(pos.keys())[:8]}")
 
+        # Exposure keeps counting the whole holding (unchanged, conservative).
+        total_pos_value += float(pos_value)
+
+        # Round 3: the bot manages and sells only the shares its own records
+        # say it bought. No record: the holding is the owner's, never sold.
+        # Records unreadable: nothing is sold this run, and a person is told.
+        owned_status, owned_qty = bot_owned_quantity(sym, sym_state(state, sym))
+        if owned_status == "unreadable":
+            msg = (f"{sym}: the bot's position records could not be read, or a ledger "
+                   f"write failed earlier (ledger_blocked={sym_state(state, sym).get('ledger_blocked')!r}), "
+                   f"so it cannot tell its shares from the owner's. No exit this run.")
+            append_log(log_file, "OWNED_QTY_UNREADABLE", symbol=sym, details=msg)
+            print_status("OWNED_QTY_UNREADABLE", msg)
+            monitor.log_error("owned_qty_unreadable", RuntimeError(msg), symbol=sym,
+                              severity="critical")
+            continue
+        if owned_status == "none" and format_equity_quantity(qty) is None:
+            # Leftover below Public's 5-decimal minimum (e.g. after a sale of
+            # a 7-decimal holding): unsellable by anyone, so no alert.
+            append_log(log_file, "DUST_HOLDING", symbol=sym, details=f"account={qty}; below 5 decimals")
+            continue
+        if owned_status == "none":
+            msg = (f"{sym}: account holds {qty} but the bot has no record of buying "
+                   f"it; treated as the owner's and never sold.")
+            append_log(log_file, "UNTRACKED_HOLDING", symbol=sym, details=msg)
+            print_status("UNTRACKED_HOLDING", msg)
+            monitor.log_error("untracked_holding", RuntimeError(msg), symbol=sym,
+                              severity="warning")
+            continue
+        account_qty = float(qty)
+        if owned_qty < qty:
+            frac = owned_qty / qty
+            append_log(log_file, "MIXED_HOLDING", symbol=sym,
+                       details=f"account={qty} bot_owned={owned_qty}; only the bot's part is managed")
+            pos_value = float(pos_value) * frac
+            pnl_usd = (pnl_usd * frac) if pnl_usd is not None else None
+            qty = owned_qty
+
         snapshots.append({
             "symbol": sym,
             "pos": pos,
             "qty": float(qty),
+            "account_qty": account_qty,
             "value": float(pos_value),
             "pnl_pct": pnl_pct,
             "pnl_usd": pnl_usd,
             "last": last_px,
             "avg_cost": avg_cost,
         })
-        total_pos_value += float(pos_value)
 
     total_exposure = total_pos_value / total_equity if total_equity > 0 else 0.0
 
@@ -1861,6 +2506,10 @@ def run_live_cycle(
         for snap in snapshots:
             sym = snap["symbol"]
             qty = snap["qty"]
+            if sym_state(state, sym).get("pending_order"):
+                append_log(log_file, "ORDER_STILL_PENDING", symbol=sym,
+                    details="LOCKDOWN skipped: an earlier order is still working")
+                continue
             try:
                 result = client.place_market_sell_quantity(sym, qty)
             except Exception as lock_err:
@@ -1869,13 +2518,17 @@ def run_live_cycle(
                 monitor.log_error("place_sell_lockdown", lock_err, symbol=sym, severity="critical")
                 print_status("ORDER_ERROR", f"{sym} LOCKDOWN sell failed — continuing")
                 continue
+            fill = confirm_sell(client, result, sym, qty, "lockdown", log_file,
+                                sym_state(state, sym), entry_price=snap["avg_cost"])
+            if fill is None:
+                continue
             trades_today += 1
             monitor.trade_count += 1
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=snap["avg_cost"], exit_price=snap["last"],
                 pnl_pct=snap["pnl_pct"], pnl_usd=snap["pnl_usd"],
-                amount_usd=snap["value"], strategy="lockdown",
+                amount_usd=snap["value"], strategy="lockdown", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -1886,13 +2539,15 @@ def run_live_cycle(
                 details=f"LOCKDOWN days_left={days_left} qty={qty:.8f}",
             )
             print_status("SELL_SUBMITTED", f"{sym} LOCKDOWN qty={qty:.8f}")
-            # Book the close so Supabase doesn't keep showing an open position.
-            try:
-                notify_sell(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"],
-                            snap["value"], "lockdown")
-                close_position(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"], "lockdown")
-            except Exception:
-                pass
+            # Book the close FIRST (round 3c, reviewer P2): the open row is the
+            # bot's only ownership record, so a notification failure must not
+            # leave it open (later runs would sell the owner's shares).
+            # close_position never raises; a failed write blocks the symbol.
+            close_position(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"], "lockdown")
+            for _k in _ENTRY_STATE_KEYS:
+                sym_state(state, sym).pop(_k, None)
+            _notify_sell_safe(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"],
+                              snap["value"], "lockdown")
         save_state(state)
         return
 
@@ -1914,6 +2569,16 @@ def run_live_cycle(
         pos_value = snap["value"]
 
         sstate = sym_state(state, sym)
+
+        if sstate.get("pending_order"):
+            # An earlier order for this symbol is still working at Public.
+            # Placing another exit now could sell the same shares twice.
+            append_log(log_file, "ORDER_STILL_PENDING", symbol=sym,
+                       details="exits skipped this cycle: an earlier order is still working")
+            continue
+
+        # Round 3b (reviewer N3): dollar baselines follow the managed quantity.
+        rescale_baselines(sstate, float(qty), _pos_finite(snap.get("account_qty")))
 
         # Roll day state at start of new trading day
         dkey = today_key_et()
@@ -2075,11 +2740,15 @@ def run_live_cycle(
                 append_log(log_file, "ORDER_ERROR", symbol=sym, details=f"MOMENTUM_EXIT sell failed: {sell_err}")
                 monitor.log_error("place_sell_momentum", sell_err, symbol=sym, severity="warning")
                 continue
+            fill = confirm_sell(client, result, sym, qty, "momentum_exit", log_file, sstate,
+                                entry_price=entry_price)
+            if fill is None:
+                continue
             trades_today += 1
             monitor.trade_count += 1
             monitor.log_event("ORDER_FILLED", symbol=sym, metadata={"side": "SELL", "strategy": "momentum_exit"})
             # Fetch fill price FIRST, then compute PnL, then log — correct order
-            sell_fill = client.get_fill_price(result["orderId"], log_file) if not client.dry_run else None
+            sell_fill = fill["price"]
             # Get entry price: local state → Supabase positions → snapshot → 0
             _raw_entry = sstate.get("entry_price")
             if not _raw_entry or float(_raw_entry) <= 0:
@@ -2107,12 +2776,13 @@ def run_live_cycle(
             # here, so the >8% shrink needed to trigger it is easy to hit.
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=true_entry if true_entry > 0 else None,
                 exit_price=actual_exit,
                 pnl_pct=true_pnl_pct, pnl_usd=true_pnl_usd,
-                amount_usd=true_amount, strategy="momentum_exit",
+                amount_usd=true_amount, strategy="momentum_exit", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2129,8 +2799,8 @@ def run_live_cycle(
             if _disc_pnl_pct is None and true_entry > 0:
                 _disc_pnl_pct = (actual_exit - true_entry) / true_entry
                 _disc_pnl_usd = _disc_pnl_pct * true_amount
-            notify_sell(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "momentum_exit")
             close_position(sym, actual_exit, true_pnl_pct, true_pnl_usd, "momentum_exit")
+            _notify_sell_safe(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "momentum_exit")
             sstate["halt_until_day_key_et"] = dkey
             continue
 
@@ -2159,13 +2829,17 @@ def run_live_cycle(
                 append_log(log_file, "ORDER_ERROR", symbol=sym, details=f"DAILY_LOSS_LIMIT sell failed: {sell_err}")
                 monitor.log_error("place_sell_daily_loss", sell_err, symbol=sym, severity="warning")
                 continue
+            fill = confirm_sell(client, result, sym, qty, "daily_loss_limit", log_file, sstate,
+                                entry_price=entry_price, cooldown_days=loss_cooldown_days)
+            if fill is None:
+                continue
             trades_today += 1
             monitor.trade_count += 1
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=entry_price, exit_price=current_price,
                 pnl_pct=pnl_pct, pnl_usd=pnl_usd,
-                amount_usd=pos_value, strategy="daily_loss_limit",
+                amount_usd=pos_value, strategy="daily_loss_limit", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2188,10 +2862,10 @@ def run_live_cycle(
             #      when Public reports no positions but Supabase shows some.
             #   3. No Discord notice — the two most important exits in the
             #      system were the only ones that told you nothing.
-            _kill_exit_price = float(current_price or 0)
+            _kill_exit_price = float(fill["price"] or current_price or 0)
             try:
-                notify_sell(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "daily_loss_limit")
                 close_position(sym, _kill_exit_price, pnl_pct, pnl_usd, "daily_loss_limit")
+                _notify_sell_safe(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "daily_loss_limit")
             except Exception as _bk_err:
                 append_log(log_file, "BOOKKEEPING_ERROR", symbol=sym,
                     details=f"DAILY_LOSS_LIMIT close_position failed: {_bk_err}")
@@ -2201,6 +2875,7 @@ def run_live_cycle(
             sstate.pop("entry_date", None)
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             sstate["halt_until_day_key_et"] = dkey
             trigger_cooldown(sstate, loss_cooldown_days)
             continue
@@ -2213,13 +2888,17 @@ def run_live_cycle(
                 append_log(log_file, "ORDER_ERROR", symbol=sym, details=f"MAX_DRAWDOWN sell failed: {sell_err}")
                 monitor.log_error("place_sell_max_drawdown", sell_err, symbol=sym, severity="warning")
                 continue
+            fill = confirm_sell(client, result, sym, qty, "max_drawdown", log_file, sstate,
+                                entry_price=entry_price, cooldown_days=loss_cooldown_days)
+            if fill is None:
+                continue
             trades_today += 1
             monitor.trade_count += 1
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=entry_price, exit_price=current_price,
                 pnl_pct=pnl_pct, pnl_usd=pnl_usd,
-                amount_usd=pos_value, strategy="max_drawdown",
+                amount_usd=pos_value, strategy="max_drawdown", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2232,10 +2911,10 @@ def run_live_cycle(
             print_status("SELL_SUBMITTED", f"{sym} MAX_DRAWDOWN dd={dd:.2%}")
             # See the DAILY_LOSS_LIMIT branch above for why this bookkeeping
             # is here (added 2026-08-08).
-            _kill_exit_price = float(current_price or 0)
+            _kill_exit_price = float(fill["price"] or current_price or 0)
             try:
-                notify_sell(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "max_drawdown")
                 close_position(sym, _kill_exit_price, pnl_pct, pnl_usd, "max_drawdown")
+                _notify_sell_safe(sym, _kill_exit_price, pnl_pct, pnl_usd, pos_value, "max_drawdown")
             except Exception as _bk_err:
                 append_log(log_file, "BOOKKEEPING_ERROR", symbol=sym,
                     details=f"MAX_DRAWDOWN close_position failed: {_bk_err}")
@@ -2245,6 +2924,7 @@ def run_live_cycle(
             sstate.pop("entry_date", None)
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             sstate["halt_until_day_key_et"] = dkey
             trigger_cooldown(sstate, loss_cooldown_days)
             continue
@@ -2368,11 +3048,15 @@ def run_live_cycle(
                 append_log(log_file, "ORDER_ERROR", symbol=sym, details=f"DYNAMIC_TP sell failed: {sell_err}")
                 monitor.log_error("place_sell_tp", sell_err, symbol=sym, severity="warning")
                 continue
+            fill = confirm_sell(client, result, sym, qty, "dynamic_tp", log_file, sstate,
+                                entry_price=entry_price)
+            if fill is None:
+                continue
             trades_today += 1
             monitor.trade_count += 1
             # Use stored entry price for accurate PnL if available
             # Fetch fill price FIRST, then compute PnL, then log — correct order
-            sell_fill = client.get_fill_price(result["orderId"], log_file) if not client.dry_run else None
+            sell_fill = fill["price"]
             _raw_entry = sstate.get("entry_price")
             if not _raw_entry or float(_raw_entry) <= 0:
                 _pos = get_open_position(sym)
@@ -2399,12 +3083,13 @@ def run_live_cycle(
             # here, so the >8% shrink needed to trigger it is easy to hit.
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=true_entry if true_entry > 0 else None,
                 exit_price=actual_exit,
                 pnl_pct=true_pnl_pct, pnl_usd=true_pnl_usd,
-                amount_usd=true_amount, strategy="dynamic_tp",
+                amount_usd=true_amount, strategy="dynamic_tp", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2420,8 +3105,8 @@ def run_live_cycle(
             if _disc_pnl_pct is None and true_entry > 0:
                 _disc_pnl_pct = (actual_exit - true_entry) / true_entry
                 _disc_pnl_usd = _disc_pnl_pct * true_amount
-            notify_sell(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_tp")
             close_position(sym, actual_exit, true_pnl_pct, true_pnl_usd, "dynamic_tp")
+            _notify_sell_safe(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_tp")
             sstate["halt_until_day_key_et"] = dkey
 
         elif pnl_pct <= -dynamic_sl:
@@ -2431,10 +3116,14 @@ def run_live_cycle(
                 append_log(log_file, "ORDER_ERROR", symbol=sym, details=f"DYNAMIC_SL sell failed: {sell_err}")
                 monitor.log_error("place_sell_sl", sell_err, symbol=sym, severity="warning")
                 continue
+            fill = confirm_sell(client, result, sym, qty, "dynamic_sl", log_file, sstate,
+                                entry_price=entry_price, cooldown_days=loss_cooldown_days)
+            if fill is None:
+                continue
             trades_today += 1
             monitor.trade_count += 1
             # Fetch fill price FIRST, then compute PnL, then log — correct order
-            sell_fill = client.get_fill_price(result["orderId"], log_file) if not client.dry_run else None
+            sell_fill = fill["price"]
             _raw_entry = sstate.get("entry_price")
             if not _raw_entry or float(_raw_entry) <= 0:
                 _pos = get_open_position(sym)
@@ -2461,12 +3150,13 @@ def run_live_cycle(
             # here, so the >8% shrink needed to trigger it is easy to hit.
             sstate.pop("peak_value", None)
             sstate.pop("day_start_value", None)
+            sstate.pop("baseline_qty", None)
             log_trade(
                 symbol=sym, side="SELL",
                 entry_price=true_entry if true_entry > 0 else None,
                 exit_price=actual_exit,
                 pnl_pct=true_pnl_pct, pnl_usd=true_pnl_usd,
-                amount_usd=true_amount, strategy="dynamic_sl",
+                amount_usd=true_amount, strategy="dynamic_sl", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2482,8 +3172,8 @@ def run_live_cycle(
             if _disc_pnl_pct is None and true_entry > 0:
                 _disc_pnl_pct = (actual_exit - true_entry) / true_entry
                 _disc_pnl_usd = _disc_pnl_pct * true_amount
-            notify_sell(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_sl")
             close_position(sym, actual_exit, true_pnl_pct, true_pnl_usd, "dynamic_sl")
+            _notify_sell_safe(sym, actual_exit, _disc_pnl_pct, _disc_pnl_usd, true_amount, "dynamic_sl")
             sstate["halt_until_day_key_et"] = dkey
             trigger_cooldown(sstate, loss_cooldown_days)
 
@@ -2543,6 +3233,10 @@ def run_live_cycle(
 
             # Skip if already holding (live portfolio is the source of truth)
             if find_equity_position(portfolio, sym):
+                continue
+
+            # Skip while an earlier order for this symbol is still working.
+            if (state.get("symbols") or {}).get(sym, {}).get("pending_order"):
                 continue
 
             # Belt-and-suspenders: also check Supabase. If a recent buy hasn't
@@ -2729,19 +3423,38 @@ def run_live_cycle(
                 continue
             trades_today += 1
             buys_today += 1          # governs the entry cap — see loop head
-            monitor.trade_count += 1
             open_positions += 1
             total_pos_value += alloc_value
             total_exposure = total_pos_value / total_equity
 
-            # Store entry price and date in state for accurate PnL tracking and hold period
             sstate = sym_state(state, sym)
+            # Book only what Public reports FILLED (review F2). A submitted
+            # but unfilled BUY still counts against today's entry cap.
+            fill = confirm_buy(client, result, sym, alloc_value, signal_type, log_file, sstate)
+            if fill is None:
+                append_log(
+                    log_file, "LIVE_BUY_SUBMITTED",
+                    symbol=sym, side="BUY", amount_usd=f"{alloc_value:.2f}",
+                    order_id=result["orderId"], status="NOT_FILLED",
+                    details=f"signal={signal_type} not filled at submission check",
+                )
+                continue
+            monitor.trade_count += 1
+            if fill["qty"]:
+                # Round 3d: the ledger quantity is what Public filled, never
+                # an estimate from dollars / price (a fill reported without
+                # an average price used to keep the estimate).
+                qty = float(fill["qty"])
+                if fill["price"]:
+                    alloc_value = qty * float(fill["price"])
+
+            # Store entry price and date in state for accurate PnL tracking and hold period
             sstate["entry_price"] = price
             sstate["entry_amount"] = alloc_value
             sstate["entry_date"] = today_key_et()
 
-            # Fetch actual fill price from Public API (more accurate than Polygon close)
-            fill_price = client.get_fill_price(result["orderId"], log_file) if not client.dry_run else None
+            # Public's average fill price (more accurate than Polygon close)
+            fill_price = fill["price"]
             actual_entry = fill_price if fill_price and fill_price > 0 else price
             entry_is_estimated = fill_price is None or fill_price <= 0
 
@@ -2750,6 +3463,7 @@ def run_live_cycle(
                 entry_price=actual_entry, exit_price=None,
                 pnl_pct=None, pnl_usd=None,
                 amount_usd=alloc_value, strategy=signal_type,
+                order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_BUY_SUBMITTED",
@@ -2763,7 +3477,11 @@ def run_live_cycle(
             sstate["entry_price"] = actual_entry
             print_status("BUY_SUBMITTED", f"{sym} alloc=${alloc_value:.2f} confidence={confidence:.4f} signal={signal_type} fill={actual_entry:.2f}")
             notify_buy(sym, actual_entry, alloc_value, signal_type, confidence)
-            upsert_open_position(sym, actual_entry, today_key_et(), qty, alloc_value, signal_type, estimated=entry_is_estimated)
+            # A dry run writes its row as "dry_run:<signal>": no real order bought
+            # it, so a later live run never counts it as the bot's shares.
+            upsert_open_position(sym, actual_entry, today_key_et(), qty, alloc_value,
+                                 signal_type if not client.dry_run else f"dry_run:{signal_type}",
+                                 estimated=entry_is_estimated)
 
     save_state(state)
 

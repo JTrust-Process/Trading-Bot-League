@@ -80,58 +80,60 @@ def _mask_acct(v) -> str:
     return s[:4] + "..." + s[-4:] if len(s) > 8 else (s or "?")
 
 
+# Round 3 (2026-12-23): explicit, expected account only. Identical copies live
+# in league_core/public_api/auth.py, bots/stock_momentum_v1/bot.py and
+# bots/crypto_ema_atr_v1/crypto_bot/exchange/public_api.py (the bots also run
+# standalone); league_core/_account_guard_smoke.py checks they agree.
+def select_trading_account(accounts, pinned, no_bot_csv):
+    """Pure. (account_id, "") when allowed, else (None, reason). Never falls
+    back to the first account. Rules: PUBLIC_ACCOUNT_ID set; account list
+    readable; pin in it; pin not in PUBLIC_ACCOUNT_IDS_NO_BOT (accounts no bot
+    may trade or count, e.g. one run by another app); when the key sees more
+    than one account, PUBLIC_ACCOUNT_IDS_NO_BOT must be set, so the accounts
+    to leave alone are stated, not assumed; account type, when reported, is
+    BROKERAGE."""
+    pinned = (pinned or "").strip()
+    no_bot = {x.strip() for x in (no_bot_csv or "").split(",") if x.strip()}
+    if not pinned:
+        return None, "PUBLIC_ACCOUNT_ID is not set; no fallback to the first account"
+    if pinned in no_bot:
+        return None, "PUBLIC_ACCOUNT_ID is listed in PUBLIC_ACCOUNT_IDS_NO_BOT"
+    if accounts is None:
+        return None, "account list could not be read, so the pinned account is unverified"
+    accts = [a for a in accounts if isinstance(a, dict)]
+    match = [a for a in accts if str(a.get("accountId") or "") == pinned]
+    if not match:
+        return None, "PUBLIC_ACCOUNT_ID is not in this key's account list"
+    if len(accts) > 1 and not no_bot:
+        return None, ("this key sees several accounts and PUBLIC_ACCOUNT_IDS_NO_BOT is "
+                      "not set; list the accounts no bot may touch")
+    atype = str(match[0].get("accountType") or "").upper()
+    if atype and atype != "BROKERAGE":
+        return None, f"PUBLIC_ACCOUNT_ID is a {atype} account, not BROKERAGE"
+    return pinned, ""
+
+
 def get_primary_account_id() -> str:
-    """Resolve the brokerage account to trade on.
+    """The brokerage account to trade on; raises when not allowed.
 
-    HISTORY (2026-07-25): this previously returned `accounts[0]` with no
-    pin and no validation. Public's account ordering is NOT stable, and
-    the user now has 7 accounts (3 brokerage). The ordering shifted at
-    some point and moved this bot off 5OG08899 — where its crypto
-    position actually sits — onto whichever account happened to be first.
-    Silently trading the wrong account is a serious failure mode, so the
-    resolver now honors an explicit pin and validates it.
-
-    Resolution order:
-      1. PUBLIC_ACCOUNT_ID env var, VALIDATED against the account list.
-         Not in the list -> raise. Trading the wrong account is worse
-         than not trading.
-      2. Unset -> accounts[0], with a loud warning when more than one
-         account exists (that's the ambiguous case that caused the drift).
-
-    Result is cached per process; the account cannot change mid-cycle.
+    Round 3 (2026-12-23): select_trading_account decides. No fallback to
+    accounts[0] (Public's ordering is not stable and the owner has several
+    accounts, one run by another app). Cached per process.
     """
     cached = _account_id_cache.get("account_id")
     if cached:
         return str(cached)
-
-    data = get_accounts()
-    accounts = [a for a in (data.get("accounts") or []) if isinstance(a, dict)]
-    if not accounts:
-        raise RuntimeError(f"No accounts found. Full response: {data}")
-
-    valid = {str(a.get("accountId")) for a in accounts if a.get("accountId")}
-    pinned = (os.getenv("PUBLIC_ACCOUNT_ID") or "").strip()
-
-    if pinned:
-        if pinned in valid:
-            print(f"[public_api] account {_mask_acct(pinned)} "
-                  f"(pinned via PUBLIC_ACCOUNT_ID)")
-            _account_id_cache["account_id"] = pinned
-            return pinned
-        raise RuntimeError(
-            f"PUBLIC_ACCOUNT_ID={_mask_acct(pinned)} is not in this key's "
-            f"account list {sorted(_mask_acct(v) for v in valid)}. Refusing to "
-            f"fall back to accounts[0] — that is how this bot silently drifted "
-            f"onto the wrong account. Fix the secret."
-        )
-
-    acct = str(accounts[0].get("accountId") or "")
+    try:
+        data = get_accounts()
+        accounts = [a for a in (data.get("accounts") or []) if isinstance(a, dict)]
+    except Exception as e:
+        print(f"[public_api] account list failed: {e}")
+        accounts = None
+    acct, why = select_trading_account(accounts, os.getenv("PUBLIC_ACCOUNT_ID"),
+                                       os.getenv("PUBLIC_ACCOUNT_IDS_NO_BOT"))
     if not acct:
-        raise RuntimeError(f"First account has no accountId. Full response: {data}")
-    if len(accounts) > 1:
-        print(f"[public_api] WARNING: {len(accounts)} accounts returned and "
-              f"PUBLIC_ACCOUNT_ID is unset; defaulting to {_mask_acct(acct)}. "
-              f"Pin it explicitly — ordering is not guaranteed stable.")
+        raise RuntimeError(f"Refusing to trade: {why}.")
+    print(f"[public_api] account {_mask_acct(acct)} (pinned via PUBLIC_ACCOUNT_ID)")
     _account_id_cache["account_id"] = acct
     return acct
 

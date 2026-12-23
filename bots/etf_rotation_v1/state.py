@@ -64,17 +64,18 @@ def load_state(default_capital: float) -> Dict[str, Any]:
     """
     paper_capital = _env_float("ETF_PAPER_CAPITAL", default_capital)
     open_symbols = league.get_open_symbols(asset_class="etf")
-    if open_symbols is None:
-        # League unreachable / unconfigured. Empty target = "no prior
-        # positions" — if regime calls for a basket, the cycle will
-        # open it. Same recovery semantics as before, just rarer.
-        last_target_set: list[str] = []
-    else:
-        last_target_set = open_symbols
+    # CHANGED 2026-12-23 (review F6). A failed read used to degrade to "no
+    # prior positions", so the cycle bought a new basket while still
+    # holding the old one. It is now reported as ledger_unavailable and
+    # run_cycle stops without trading. (An unconfigured League still
+    # returns None here too; the bot cannot trade without it anyway.)
+    ledger_unavailable = open_symbols is None
+    last_target_set: list[str] = [] if ledger_unavailable else open_symbols
     return {
-        "last_target_set":   last_target_set,
-        "last_rebalance_at": None,
-        "paper_capital":     paper_capital,
+        "last_target_set":    last_target_set,
+        "last_rebalance_at":  None,
+        "paper_capital":      paper_capital,
+        "ledger_unavailable": ledger_unavailable,
     }
 
 

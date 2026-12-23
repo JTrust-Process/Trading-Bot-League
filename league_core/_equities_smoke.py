@@ -94,7 +94,8 @@ def main() -> int:
     # ── _build_payload SELL (quantity) ─────────────────────────────────────
     p_sell = equities._build_payload("oid-2", "SELL", "QQQ", quantity=0.123456789)
     fails += _check("SELL payload orderSide",    "SELL",        p_sell["orderSide"])
-    fails += _check("SELL payload quantity fmt", "0.12345679",  p_sell["quantity"])
+    # 5dp, rounded DOWN (was 8dp, rounded; Public rejects >5dp - 2026-12-22)
+    fails += _check("SELL payload quantity fmt", "0.12345",     p_sell["quantity"])
     if "amount" in p_sell:
         print("  FAIL SELL payload should NOT carry 'amount'")
         fails += 1
@@ -142,7 +143,7 @@ def main() -> int:
     res_s = equities.place_market_sell("QQQ", 0.5, dry_run=True)
     fails += _check("SELL dry_run ok=True", True, res_s["ok"])
     fails += _check("SELL dry_run side",    "SELL", res_s["payload"]["orderSide"])
-    fails += _check("SELL dry_run quantity", "0.50000000", res_s["payload"]["quantity"])
+    fails += _check("SELL dry_run quantity", "0.50000", res_s["payload"]["quantity"])
 
     res_s_zero = equities.place_market_sell("QQQ", 0, dry_run=True)
     fails += _check("SELL quantity=0 refused", False, res_s_zero["ok"])

@@ -2,7 +2,7 @@
 
 import os
 
-from crypto_bot.logging._supabase import safe_insert, now_iso
+from crypto_bot.logging._supabase import safe_insert, now_iso, get_client
 from crypto_bot.league import league_status  # ADDITIVE — fail-silent trade mirror to League
 
 
@@ -79,3 +79,18 @@ def log_trade(
         )
     except Exception:
         pass
+
+def trade_recorded(order_id: str | None) -> bool | None:
+    """Round 3d: is there already a crypto_trades row for this Public order
+    id? True / False, or None when the table could not be read. Used when
+    an order is resolved by a later run, whose state may be an older copy
+    written before the order was booked."""
+    if not order_id:
+        return False
+    try:
+        resp = (get_client().table("crypto_trades").select("order_id")
+                .eq("order_id", order_id).limit(1).execute())
+    except Exception as e:  # noqa: BLE001
+        print(f"[supabase_logger] trade lookup failed for {order_id}: {e}")
+        return None
+    return bool(resp.data)
