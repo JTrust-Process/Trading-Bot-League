@@ -239,6 +239,15 @@ jobs:
       - name: Smoke — ETF re-check R1-R6
         run: python -m league_core._order_safety_r2_smoke
 
+      # Round 3 (2026-12-23): bots sell only what their own records say they
+      # bought (never the owner's shares or crypto), and trade only the
+      # explicitly pinned, expected account.
+      - name: Smoke — crypto sells only its recorded quantity
+        run: python -m bots.crypto_ema_atr_v1._sell_qty_smoke
+
+      - name: Smoke — explicit expected account only
+        run: python -m league_core._account_guard_smoke
+
       # Read-only scoreboard. Tests the pure aggregation helpers only —
       # no Supabase, no credentials. Also asserts structurally that the
       # script never calls requests.post/patch/put/delete, so "read-only"
