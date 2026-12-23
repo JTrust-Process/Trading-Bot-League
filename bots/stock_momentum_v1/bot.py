@@ -1589,7 +1589,33 @@ def classify_order(data: Any) -> Dict[str, Any]:
         outcome = "pending"
     return {"outcome": outcome, "status": status or "UNKNOWN",
             "filled_quantity": filled, "average_price": avg,
-            "terminal": terminal, "reject_reason": d.get("rejectReason")}
+            "terminal": terminal, "reject_reason": d.get("rejectReason"),
+            "found": bool(status)}
+
+
+# Re-check R5 (2026-12-23): a working order Public cannot find, or one that
+# stays working for days, used to block its symbol (including the stop-loss)
+# with a warning every run and no limit. Waiting stays the rule (resubmitting
+# could sell twice; cancelling is a person's call), but after
+# PENDING_LOOKUP_FAILURES_ESCALATE consecutive runs without Public finding the
+# order (default 3) or PENDING_ORDER_ESCALATE_HOURS since submission (default
+# 72, covering a long weekend) the run logs a CRITICAL "order_stuck" error, so
+# it is failed and the health monitor alerts a person.
+PENDING_LOOKUP_FAILURES_ESCALATE = int(float(os.getenv("PENDING_LOOKUP_FAILURES_ESCALATE", "3") or 3))
+PENDING_ORDER_ESCALATE_HOURS = float(os.getenv("PENDING_ORDER_ESCALATE_HOURS", "72") or 72)
+
+
+def _pending_stuck(p: Dict[str, Any]) -> Optional[str]:
+    if int(p.get("lookup_failures") or 0) >= PENDING_LOOKUP_FAILURES_ESCALATE:
+        return f"Public could not find the order on {p['lookup_failures']} consecutive runs"
+    try:
+        since = datetime.fromisoformat(str(p.get("submitted_at"))).replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return None
+    hours = (utcnow().replace(tzinfo=None) - since).total_seconds() / 3600.0
+    if hours >= PENDING_ORDER_ESCALATE_HOURS:
+        return f"order still working after {hours:.0f} hours"
+    return None
 
 
 def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
@@ -1625,6 +1651,7 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
             "strategy": strategy, "filled_booked": booked,
             "entry_price": entry_price, "submitted_at": utcnow().isoformat(),
             "cooldown_days": cooldown_days,
+            "lookup_failures": 0 if o.get("found") else 1,
         }
     elif side == "SELL" and booked > 0 and cooldown_days:
         # A loss exit that partly filled before it ended: the shares sold at
@@ -1723,11 +1750,20 @@ def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
                           strategy=strategy)
             p["filled_booked"] = filled
         if not o["terminal"]:
+            p["lookup_failures"] = 0 if o.get("found") else int(p.get("lookup_failures") or 0) + 1
             append_log(log_file, "ORDER_STILL_PENDING", symbol=sym, order_id=order_id,
                        status=o["status"], details=f"{side} filled={filled}")
-            monitor.log_error("order_still_pending",
-                              RuntimeError(f"{side} {order_id} status={o['status']} filled={filled}"),
-                              symbol=sym, severity="warning")
+            why = _pending_stuck(p)
+            if why:
+                msg = (f"{side} {order_id} status={o['status']}: {why}. Not resubmitted; "
+                       f"a person must check it at Public.")
+                append_log(log_file, "ORDER_STUCK", symbol=sym, order_id=order_id, details=msg)
+                print_status("ORDER_STUCK", f"{sym} {msg}")
+                monitor.log_error("order_stuck", RuntimeError(msg), symbol=sym, severity="critical")
+            else:
+                monitor.log_error("order_still_pending",
+                                  RuntimeError(f"{side} {order_id} status={o['status']} filled={filled}"),
+                                  symbol=sym, severity="warning")
             still += 1
             continue
         ss.pop("pending_order", None)

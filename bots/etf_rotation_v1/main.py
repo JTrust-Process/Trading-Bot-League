@@ -574,10 +574,11 @@ def _apply_order_outcome(
     pending = not outcome["terminal"]
     meta = {k: v for k, v in (pos_metadata or {}).items() if k != "pending_order"}
     meta["order_status"] = status
+    track = _pending_tracking(pos_metadata, order_id, outcome)
     if pending:
         meta["pending_order"] = {"order_id": order_id, "side": side,
                                  "booked_qty": filled,
-                                 "submitted_qty": submitted_qty}
+                                 "submitted_qty": submitted_qty, **track}
     trade_meta = {"fill_price_estimated": estimated, "dry_run": False,
                   "order_status": status, "pre_trade": pre_trade or {}}
 
@@ -591,7 +592,7 @@ def _apply_order_outcome(
         )
         meta["pending_order"] = {"order_id": order_id, "side": side,
                                  "booked_qty": booked_qty,
-                                 "submitted_qty": submitted_qty}
+                                 "submitted_qty": submitted_qty, **track}
         if side == "BUY" and position_qty <= 0 and booked_qty <= 0:
             _ledger_write(league.upsert_position(symbol=symbol, asset_class="etf",
                                    status="open", quantity=0.0,
@@ -700,6 +701,50 @@ def _book_fill(run_id, symbol, side, order_id, filled, price, booked_qty,
     ), "bot_trades insert", symbol, run_id)
 
 
+# ── Stuck orders (added 2026-12-23, re-check R5) ─────────────────────────
+#
+# A working order blocks new orders for its symbol (and, for this bot, the
+# whole rebalance) until Public reports it finished. If Public can never
+# find it, or it stays working for days, that used to mean a warning every
+# hour, forever. Waiting stays the rule: resubmitting could sell twice and
+# cancelling is a person's call. But after PENDING_LOOKUP_FAILURES_ESCALATE
+# consecutive cycles in which Public could not find the order (default 3,
+# about 3 hours), or PENDING_ORDER_ESCALATE_HOURS since it was submitted
+# (default 72: a market order placed before a long weekend can legitimately
+# wait that long), the cycle logs ORDER_STUCK and is FAILED, so the health
+# monitor alerts a person to check the order at Public.
+
+PENDING_LOOKUP_FAILURES_ESCALATE = int(_env_float("PENDING_LOOKUP_FAILURES_ESCALATE", 3))
+PENDING_ORDER_ESCALATE_HOURS = _env_float("PENDING_ORDER_ESCALATE_HOURS", 72.0)
+_STUCK = [0]
+
+
+def _pending_tracking(pos_metadata: Optional[dict], order_id: str,
+                      outcome: dict) -> dict:
+    """since / lookup_failures for a working order, carried across cycles."""
+    prev = (pos_metadata or {}).get("pending_order") if isinstance(pos_metadata, dict) else None
+    same = isinstance(prev, dict) and str(prev.get("order_id")) == str(order_id)
+    since = (prev.get("since") if same else None) or _utcnow_iso()
+    fails = int(prev.get("lookup_failures") or 0) if same else 0
+    fails = 0 if outcome.get("found") else fails + 1
+    return {"since": since, "lookup_failures": fails}
+
+
+def _is_stuck(track: dict) -> Optional[str]:
+    if int(track.get("lookup_failures") or 0) >= PENDING_LOOKUP_FAILURES_ESCALATE:
+        return f"Public could not find the order on {track['lookup_failures']} consecutive cycles"
+    try:
+        since = datetime.fromisoformat(str(track.get("since")))
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        hours = (datetime.now(timezone.utc) - since).total_seconds() / 3600.0
+    except (TypeError, ValueError):
+        return None
+    if hours >= PENDING_ORDER_ESCALATE_HOURS:
+        return f"order still working after {hours:.0f} hours"
+    return None
+
+
 def _reconcile_pending_orders(run_id: Optional[str]) -> Optional[int]:
     """Resolve orders a previous cycle left working (metadata.pending_order).
     Returns how many are still unresolved, or None if the ledger could not
@@ -739,6 +784,19 @@ def _reconcile_pending_orders(run_id: Optional[str]) -> Optional[int]:
         )
         if not outcome["terminal"]:
             unresolved += 1
+            why = _is_stuck(_pending_tracking(meta, str(pend["order_id"]), outcome))
+            if why:
+                _STUCK[0] += 1
+                league.log_event(
+                    "ORDER_STUCK", symbol=sym,
+                    message=(f"{pend.get('side')} {pend['order_id']}: {why}. Not "
+                             f"resubmitted; a person must check it at Public."),
+                    metadata={"order_id": pend["order_id"], "status": outcome["status"],
+                              "since": pend.get("since"),
+                              "lookup_failures": pend.get("lookup_failures")},
+                    run_id=run_id,
+                )
+                print(f"[etf]   ORDER_STUCK {sym} {pend['order_id']}: {why}")
     return unresolved
 
 
@@ -874,6 +932,7 @@ def run_cycle() -> str:
         if mode == "live":
             # Resolve orders an earlier cycle left working before deciding
             # anything new (review F2, 2026-12-23).
+            _STUCK[0] = 0
             unresolved = _reconcile_pending_orders(run_id)
             wf = _take_write_failures()
             if wf and unresolved is not None:
@@ -899,7 +958,8 @@ def run_cycle() -> str:
                     message=f"{unresolved} order(s) still working; rebalance deferred",
                     run_id=run_id,
                 )
-                final_status = "warning"
+                # R5: an order stuck past the limit fails the run (alerts).
+                final_status = "failed" if _STUCK[0] else "warning"
                 error_count += 1
                 return final_status
             # Reconciliation may have closed or filled rows: re-derive the

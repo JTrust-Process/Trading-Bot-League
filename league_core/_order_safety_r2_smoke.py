@@ -315,8 +315,44 @@ def test_r4_exit_row_unreadable() -> None:
           not B.posts and st == "failed" and "LEDGER_READ_FAILED" in L.events, f"{st} {B.posts} {L.events}")
 
 
+# ── R5 ──────────────────────────────────────────────────────────────────────
+
+def test_r5_stuck_lookup() -> None:
+    L, B = Ledger(), Broker(after="NEW")
+    lots(L, B)
+    M, _ = world(L, B)
+    M.run_cycle()
+    B.lookup_404 = True                     # Public can no longer find the orders
+    st = [M.run_cycle() for _ in range(4)]
+    check("R5 lookups keep failing: nothing resubmitted over 4 more cycles", sells(B) == 4, f"{B.posts}")
+    check("R5 lookups keep failing: warning first, then failed once the limit (3) is reached",
+          st[:2] == ["warning", "warning"] and st[2:] == ["failed", "failed"], str(st))
+    check("R5 lookups keep failing: ORDER_STUCK logged for each order", L.events.count("ORDER_STUCK") >= 4,
+          str(L.events.count("ORDER_STUCK")))
+    B.lookup_404 = False
+    B.fill_all()
+    st = M.run_cycle()
+    check("R5 lookup recovers and the orders filled: rows closed, run not stuck",
+          len(L.closed) == 4 and "SGOV" in L.positions and sells(B) == 4, f"{st} {L.closed}")
+
+
+def test_r5_stuck_by_age() -> None:
+    L, B = Ledger(), Broker(after="NEW")
+    lots(L, B)
+    M, _ = world(L, B)
+    M.run_cycle()
+    st = M.run_cycle()
+    check("R5 order working, found, under 72 hours: warning", st == "warning", st)
+    for p in L.positions.values():
+        p["metadata"]["pending_order"]["since"] = "2026-01-01T00:00:00+00:00"
+    st = M.run_cycle()
+    check("R5 order working for more than 72 hours: failed with ORDER_STUCK, not resubmitted",
+          st == "failed" and "ORDER_STUCK" in L.events and sells(B) == 4, f"{st} {B.posts}")
+
+
 TESTS = [test_r1_position_writes_fail, test_r1_all_writes_fail, test_r1_post_timeout,
-         test_r1_holding_guard, test_r4_row_read_fails, test_r4_exit_row_unreadable]
+         test_r1_holding_guard, test_r4_row_read_fails, test_r4_exit_row_unreadable,
+         test_r5_stuck_lookup, test_r5_stuck_by_age]
 
 
 def main() -> int:

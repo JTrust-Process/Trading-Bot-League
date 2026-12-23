@@ -249,6 +249,29 @@ def main() -> int:
     finally:
         bot.supabase, bot.STATE_FILE = orig_sb, orig_file
 
+    # ── Independent re-check R5: a stuck order is escalated, never resubmitted.
+    errs.clear()
+    ss = {"pending_order": {"order_id": "gone", "side": "SELL", "qty": 0.01, "strategy": "dynamic_sl",
+                            "filled_booked": 0.0, "entry_price": 500.0,
+                            "submitted_at": bot.utcnow().isoformat(), "lookup_failures": 0}}
+    st = {"symbols": {"MSFT": ss}}
+    c = FakeClient({})                       # Public never finds it
+    sev = []
+    for _ in range(3):
+        errs.clear()
+        left = bot.reconcile_pending_orders(c, st, log)
+        sev.append(sorted({s_ for _, s_ in errs}))
+    check("R5 lookup fails 3 runs: kept pending, critical (run failed) on the third run",
+          left == 1 and "pending_order" in ss and sev[0] == ["warning"] and sev[1] == ["warning"]
+          and sev[2] == ["critical"], str(sev))
+    errs.clear()
+    ss2 = {"pending_order": {"order_id": "old", "side": "SELL", "qty": 0.01, "strategy": "dynamic_sl",
+                             "filled_booked": 0.0, "entry_price": 500.0,
+                             "submitted_at": "2026-01-01T00:00:00", "lookup_failures": 0}}
+    c = FakeClient({"old": {"status": "NEW"}})
+    bot.reconcile_pending_orders(c, {"symbols": {"AAPL": ss2}}, log)
+    check("R5 order working for more than 72 hours: critical", ("order_stuck", "critical") in errs, str(errs))
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 
