@@ -244,6 +244,71 @@ def _live_open_position(
     return outcome["filled_quantity"] if done else None
 
 
+# ── Live exit guard (added 2026-12-23, review F1/F5) ─────────────────────
+#
+# The live SELL used to take its quantity from the bot_positions row and
+# nothing else. Two consequences, both reproduced:
+#   F1  a PAPER row (is_paper=true, e.g. the 2026-05-21 basket opened before
+#       the bot had a live order path) was sold as a real order; where the
+#       account held the same symbol for another reason, those shares went.
+#   F5  the quantity was never checked against the broker or the row's own
+#       recorded value: a row with its quantity inflated 100x sold $24,900.
+# A live exit now requires a live (is_paper=false) row whose quantity is
+# consistent with its recorded amount, and sells at most what the account
+# holds. Anything else is refused with an event and counted as an error, so
+# the rebalance halts (F3) until the ledger is reconciled by a person.
+
+_LEDGER_VALUE_TOLERANCE = 0.05   # quantity x entry may exceed amount_usd by 5%
+
+
+def _live_exit_quantity(run_id: Optional[str], symbol: str, pos: dict,
+                        recorded_qty: float, entry_price: float) -> Optional[float]:
+    """Quantity a live exit may sell for this row, or None to refuse."""
+    def refuse(event: str, message: str, **meta) -> None:
+        league.log_event(event, symbol=symbol, message=message,
+                         metadata={"recorded_qty": recorded_qty, **meta},
+                         run_id=run_id)
+        print(f"[etf]   SELL {symbol} refused: {event} {message}")
+
+    if pos.get("is_paper") is not False:
+        refuse("PAPER_LOT_REFUSED",
+               f"open row is_paper={pos.get('is_paper')!r}; a live order may only "
+               f"exit a live lot. Reconcile the ledger.")
+        return None
+    amount = pos.get("amount_usd")
+    try:
+        amount_f = float(amount) if amount is not None else None
+    except (TypeError, ValueError):
+        amount_f = None
+    implied = float(recorded_qty) * float(entry_price)
+    if amount_f is None or amount_f <= 0 or \
+            implied > amount_f * (1.0 + _LEDGER_VALUE_TOLERANCE) + 0.01:
+        refuse("LEDGER_INCONSISTENT",
+               f"quantity x entry = ${implied:.2f} vs recorded amount_usd {amount!r}",
+               amount_usd=amount, entry_price=entry_price)
+        return None
+    if equities._is_dry_run(None):  # noqa: SLF001 - no account to read in dry run
+        held = float(recorded_qty)
+    else:
+        held = equities.get_held_quantity(symbol)
+    if held is None:
+        refuse("HOLDINGS_UNKNOWN", "could not read the account's holding")
+        return None
+    sell_qty = min(float(recorded_qty), float(held))
+    if equities.format_equity_quantity(sell_qty) is None:
+        refuse("NOT_HELD", f"account holds {held}; nothing sellable",
+               held_qty=held)
+        return None
+    if sell_qty < float(recorded_qty) - 1e-9:
+        league.log_event(
+            "SELL_CAPPED_TO_HOLDINGS", symbol=symbol,
+            message=f"ledger {recorded_qty} > held {held}; selling {sell_qty}",
+            metadata={"recorded_qty": recorded_qty, "held_qty": held},
+            run_id=run_id,
+        )
+    return sell_qty
+
+
 def _live_close_position(
     run_id: Optional[str],
     symbol: str,
@@ -778,9 +843,14 @@ def run_cycle() -> str:
                 qty = float(pos["quantity"])
                 entry_price = float(pos["entry_price"])
                 if mode == "live":
+                    sell_qty = _live_exit_quantity(run_id, sym, pos, qty, entry_price)
+                    if sell_qty is None:
+                        error_count += 1
+                        continue
                     result = _live_close_position(
-                        run_id, sym, qty, entry_price, price,
+                        run_id, sym, sell_qty, entry_price, price,
                         reason="regime_change",
+                        recorded_qty=qty,
                         pos_metadata=pos.get("metadata") or {},
                     )
                     if result is None:

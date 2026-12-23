@@ -630,7 +630,7 @@ def _get_open_position(cfg: dict[str, str], symbol: str) -> Optional[dict[str, A
     url = (
         f"{cfg['url']}/rest/v1/bot_positions"
         f"?bot_id=eq.{cfg['bot_id']}&symbol=eq.{symbol}&status=eq.open"
-        f"&select=id,quantity,entry_price,amount_usd,metadata&limit=1"
+        f"&select=id,quantity,entry_price,amount_usd,is_paper,metadata&limit=1"
     )
     headers = {
         "apikey": cfg["key"],
