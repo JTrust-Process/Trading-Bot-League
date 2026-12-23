@@ -282,48 +282,120 @@ def main() -> int:
         check(f"R2 {strat} exit passes cooldown_days to confirm_sell",
               bool(m) and "cooldown_days=loss_cooldown_days" in m.group(0), m.group(0) if m else "not found")
 
-    # Round 3: the bot sells only what its own records say it bought.
+    # Round 3 / 3b: the bot sells only what its open ledger row says it owns.
     class _Q:
-        def __init__(self, db, fail):
-            self.db, self.fail, self.f, self.upd = db, fail, [], None
+        def __init__(self, sb, t):
+            self.sb, self.t, self.f, self.upd, self.ins = sb, t, [], None, None
         def select(self, *a): return self
         def eq(self, k, v): self.f.append((k, v)); return self
         def update(self, v): self.upd = v; return self
+        def insert(self, v): self.ins = v; return self
         def execute(self):
-            if self.fail:
+            if self.sb.fail or (self.sb.fail_writes and (self.upd or self.ins)):
                 raise RuntimeError("positions outage")
-            hit = [r for r in self.db if all(r.get(k) == v for k, v in self.f)]
+            if self.ins:
+                self.sb.rows.append(dict(self.ins)); return types.SimpleNamespace(data=[self.ins])
+            hit = [r for r in self.sb.rows if all(r.get(k) == v for k, v in self.f)]
             if self.upd:
                 for r in hit:
                     r.update(self.upd)
             return types.SimpleNamespace(data=hit)
     class _SB:
-        def __init__(self, rows, fail=False): self.rows, self.fail = rows, fail
-        def table(self, t): return _Q(self.rows, self.fail)
+        def __init__(self, rows, fail=False):
+            self.rows, self.fail, self.fail_writes = rows, fail, False
+        def table(self, t): return _Q(self, t)
     saved_sb = bot.supabase
+    _LB = getattr(bot, "_LEDGER_BLOCKED", {})
     rows = [{"symbol": "SCHD", "status": "open", "quantity": 0.2}]
     bot.supabase = _SB(rows)
-    check("owned qty: record row -> ok 0.2", bot.bot_owned_quantity("SCHD", {}) == ("ok", 0.2))
-    check("owned qty: state entry_qty smaller -> smaller wins",
-          bot.bot_owned_quantity("SCHD", {"entry_qty": 0.1}) == ("ok", 0.1))
-    check("owned qty: no record of buying -> none", bot.bot_owned_quantity("SGOV", {}) == ("none", 0.0))
-    check("owned qty: state only (row write failed at buy) -> ok",
-          bot.bot_owned_quantity("SGOV", {"entry_qty": 0.3}) == ("ok", 0.3))
-    ss3 = {"entry_qty": 0.2}
+    check("owned qty: open ledger row -> ok 0.2", bot.bot_owned_quantity("SCHD", {}) == ("ok", 0.2))
+    check("owned qty: no open row -> none, whatever saved state says (N1)",
+          bot.bot_owned_quantity("SGOV", {"entry_qty": 0.3, "entry_price": 100.0}) == ("none", 0.0))
+    ss3: dict = {}
     bot.reduce_recorded_quantity("SCHD", ss3, 0.05)
-    check("partial sell lowers both records", abs(ss3["entry_qty"] - 0.15) < 1e-12
-          and abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{ss3} {rows}")
+    check("partial sell lowers the ledger row", abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{rows}")
     rows[0]["quantity"] = 0.2
-    ss5 = {"entry_qty": 0.2}
+    ss5: dict = {}
     c = FakeClient({"pp": {"status": "CANCELLED", "filledQuantity": "0.05", "averagePrice": "27"}})
     bot.confirm_sell(c, {"orderId": "pp"}, "SCHD", 0.2, "dynamic_sl", log, ss5, entry_price=28.0)
-    check("partly filled then cancelled exit lowers the records to 0.15",
-          abs(ss5["entry_qty"] - 0.15) < 1e-12 and abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{ss5} {rows}")
+    check("partly filled then cancelled exit lowers the row to 0.15",
+          abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{rows}")
+    bot.supabase.fail_writes = True
+    bot.reduce_recorded_quantity("SCHD", ss5, 0.05)
+    check("failed ledger write after a sale blocks the symbol (no sale until a person checks)",
+          bot.bot_owned_quantity("SCHD", ss5)[0] == "unreadable")
+    st_ = {"symbols": {}}
+    for _sym, _why in list(_LB.items()):
+        st_["symbols"].setdefault(_sym, {})["ledger_blocked"] = _why
+    _LB.clear()
+    check("the block persists in state after the process forgets it",
+          bot.bot_owned_quantity("SCHD", st_["symbols"].get("SCHD", {}))[0] == "unreadable")
+    bot.supabase.fail_writes = False
     bot.supabase = _SB(rows, fail=True)
-    check("owned qty: records unreadable -> unreadable (never the broker qty)",
-          bot.bot_owned_quantity("SCHD", {"entry_qty": 0.2}) == ("unreadable", 0.0))
+    check("owned qty: ledger unreadable -> unreadable (never the broker qty)",
+          bot.bot_owned_quantity("SCHD", {}) == ("unreadable", 0.0))
     bot.supabase = None
     check("owned qty: no database client -> unreadable", bot.bot_owned_quantity("SCHD", {})[0] == "unreadable")
+
+    # Round 3b (coordinator): random sequences of buys, partial fills, closes,
+    # restarts, failed writes and owner purchases. Invariant: the bot never
+    # sells more than it bought and still holds (so never the owner's shares).
+    import random as _random
+    worst = []
+    for seed in range(400):
+        R = _random.Random(seed)
+        sb = _SB([])
+        bot.supabase = sb
+        _LB.clear()
+        state = {"symbols": {}}
+        bot_true = 0.0      # shares the bot really owns
+        owner = 0.0
+        bot_sold_owner = 0.0
+        for _step in range(40):
+            op = R.choice(["buy", "owner", "sell", "sell", "restart", "flaky"])
+            sb.fail_writes = R.random() < 0.2
+            ss = state["symbols"].setdefault("SCHD", {})
+            if op == "buy" and bot_true == 0:
+                q = round(R.uniform(0.01, 1.0), 5)
+                bot_true += q          # the fill happens at Public either way
+                bot.upsert_open_position("SCHD", 28.0, "2026-12-01", q, q * 28.0, "t")
+            elif op == "owner":
+                owner += round(R.uniform(0.01, 1.0), 5)
+            elif op == "sell":
+                acct = bot_true + owner
+                status, owned = bot.bot_owned_quantity("SCHD", ss)
+                if status != "ok" or acct <= 0:
+                    continue
+                qty = min(acct, owned)
+                frac = R.choice([1.0, 1.0, 0.5, 0.0])
+                sold = round(qty * frac, 8)
+                bot_sold_owner += max(0.0, sold - bot_true)
+                take_bot = min(sold, bot_true)
+                bot_true -= take_bot
+                owner -= (sold - take_bot)
+                if frac == 1.0:
+                    bot.close_position("SCHD", 27.0, -0.03, -0.1, "dynamic_sl")
+                elif sold > 0:
+                    bot.reduce_recorded_quantity("SCHD", ss, sold)
+            elif op == "restart":
+                for _sym, _why in list(_LB.items()):
+                    state["symbols"].setdefault(_sym, {})["ledger_blocked"] = _why
+                _LB.clear()
+                if R.random() < 0.3:   # saved state lost or stale, except the block
+                    keep = {k: v for k, v in ss.items() if k == "ledger_blocked"}
+                    state["symbols"]["SCHD"] = dict(keep, entry_qty=R.uniform(0, 2))
+            elif op == "flaky":
+                sb.fail = R.random() < 0.5
+                if sb.fail:
+                    st, _ = bot.bot_owned_quantity("SCHD", ss)
+                    if st == "ok":
+                        worst.append(("read failed but ok", seed))
+                sb.fail = False
+        if bot_sold_owner > 1e-9:
+            worst.append((seed, round(bot_sold_owner, 8)))
+    check("random sequences (400 x 40 steps): the bot never sells the owner's shares",
+          not worst, str(worst[:5]))
+    _LB.clear()
     bot.supabase = saved_sb
     src_all = inspect.getsource(bot.run_live_cycle)
     check("exit snapshots are gated on bot_owned_quantity before any sell",

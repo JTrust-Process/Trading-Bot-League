@@ -594,45 +594,61 @@ def read_open_position_row(symbol: str) -> Tuple[bool, Optional[Dict[str, Any]]]
 # Public reports one holding per symbol for the whole account, including any
 # shares the owner bought by hand. Selling the broker's quantity sold those
 # too.
+#
+# Round 3b (reviewer N1): ONE source: the open row in the positions ledger.
+# Its quantity is set on a fill, lowered on a partial sale, and gone when
+# the row closes. Saved state never revives it (round 3 also trusted a
+# state copy, which outlived the closed row and sold the owner's shares).
+# When a ledger write that should lower or close the record fails, the
+# symbol is blocked (state "ledger_blocked") and the bot sells none of it
+# until a person checks the row against Public and clears the flag.
+_LEDGER_BLOCKED: Dict[str, str] = {}
+
+
+def _block_symbol(symbol: str, why: str) -> None:
+    _LEDGER_BLOCKED[symbol] = f"{utcnow().isoformat()} {why}"
+    print_status("LEDGER_BLOCKED", f"{symbol}: {why}")
+    try:
+        monitor.log_error("ledger_blocked", RuntimeError(f"{symbol}: {why}"), symbol=symbol,
+                          severity="critical")
+    except Exception:
+        pass
+
+
 def bot_owned_quantity(symbol: str, sstate: Dict[str, Any]) -> Tuple[str, float]:
-    """("ok", qty) from the bot's records; ("none", 0) when it has no record
-    of buying the symbol; ("unreadable", 0) when its records cannot be read.
-    Two records exist (the positions row and state entry_qty); the smaller
-    wins, so a missed decrement in one never lets the bot sell extra."""
+    """("ok", qty) from the open ledger row; ("none", 0) when there is no
+    open row (the bot owns nothing, whatever saved state says);
+    ("unreadable", 0) when the ledger cannot be read or the symbol is
+    blocked after a failed ledger write."""
+    if sstate.get("ledger_blocked") or symbol in _LEDGER_BLOCKED:
+        return "unreadable", 0.0
     ok, row = read_open_position_row(symbol)
     if not ok:
         return "unreadable", 0.0
-    vals = []
-    if row:
-        q = _pos_finite(row.get("quantity"))
-        if q > 0:
-            vals.append(q)
-    sq = _pos_finite(sstate.get("entry_qty"))
-    if sq > 0:
-        vals.append(sq)
-    if not vals:
+    q = _pos_finite(row.get("quantity")) if row else 0.0
+    if q <= 0:
         return "none", 0.0
-    return "ok", min(vals)
+    return "ok", q
 
 
 def reduce_recorded_quantity(symbol: str, sstate: Dict[str, Any], sold: float) -> None:
-    """A SELL filled `sold` shares but the position stays open: lower both
-    records so the next exit cannot sell the owner's shares instead."""
+    """A SELL filled `sold` shares but the position stays open: lower the
+    ledger row so the next exit cannot sell the owner's shares instead."""
     if sold <= 0:
         return
-    sq = _pos_finite(sstate.get("entry_qty"))
     ok, row = read_open_position_row(symbol)
-    rq = _pos_finite(row.get("quantity")) if (ok and row) else 0.0
-    base = min(v for v in (sq, rq) if v > 0) if (sq > 0 or rq > 0) else 0.0
-    left = max(0.0, round(base - sold, 8))
-    sstate["entry_qty"] = left
-    if ok and row:
-        try:
-            supabase.table("positions").update({
-                "quantity": left, "updated_at": utcnow().isoformat(),
-            }).eq("symbol", symbol).eq("status", "open").execute()
-        except Exception as e:
-            print_status("POSITIONS_ERROR", f"quantity update failed for {symbol}: {e}")
+    if not ok:
+        _block_symbol(symbol, f"sold {sold} but the ledger could not be read to lower it")
+        return
+    if not row:
+        return
+    left = max(0.0, round(_pos_finite(row.get("quantity")) - sold, 8))
+    try:
+        supabase.table("positions").update({
+            "quantity": left, "updated_at": utcnow().isoformat(),
+        }).eq("symbol", symbol).eq("status", "open").execute()
+    except Exception as e:
+        _block_symbol(symbol, f"sold {sold} but lowering the ledger quantity failed: {e}")
 
 
 def close_position(
@@ -645,6 +661,7 @@ def close_position(
     """Mark a position as closed in Supabase. Never crashes the bot."""
     global supabase
     if supabase is None:
+        _block_symbol(symbol, f"position sold ({reason}) but there is no ledger to close")
         return
     try:
         supabase.table("positions").update({
@@ -658,6 +675,7 @@ def close_position(
         }).eq("symbol", symbol).eq("status", "open").execute()
     except Exception as e:
         print_status("POSITIONS_ERROR", f"close failed for {symbol}: {e}")
+        _block_symbol(symbol, f"position sold ({reason}) but closing the ledger row failed: {e}")
 
 
 
@@ -808,6 +826,9 @@ def _merge_file_pending_orders(state: Dict[str, Any]) -> None:
     copy is kept: the newer one wins when both have one."""
     file_syms = (_load_state_file().get("symbols") or {})
     for sym, fs in file_syms.items():
+        if isinstance(fs, dict) and fs.get("ledger_blocked"):
+            # Round 3b: a block known to either copy is kept.
+            state["symbols"].setdefault(sym, {}).setdefault("ledger_blocked", fs["ledger_blocked"])
         fp = fs.get("pending_order") if isinstance(fs, dict) else None
         if not isinstance(fp, dict) or not fp.get("order_id"):
             continue
@@ -830,6 +851,11 @@ def save_state(state: Dict[str, Any]) -> None:
     That is reported as a critical error so the run is failed and alerts.
     """
     global supabase
+    # Round 3b: a ledger block raised this run is kept in state (both copies)
+    # until a person clears it.
+    for _sym, _why in list(_LEDGER_BLOCKED.items()):
+        state.setdefault("symbols", {}).setdefault(_sym, {})["ledger_blocked"] = _why
+    _LEDGER_BLOCKED.clear()
     file_ok = True
     mirror_ok = supabase is not None
 
@@ -1740,7 +1766,6 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
         sstate["entry_price"] = price
         sstate["entry_amount"] = booked * price
         sstate["entry_date"] = today_key_et()
-        sstate["entry_qty"] = booked
         upsert_open_position(sym, price, today_key_et(), booked, booked * price,
                              strategy, estimated=False)
     details = (f"{side} order={order_id} status={o['status']} filled={filled} "
@@ -1863,7 +1888,6 @@ def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
             ss["entry_price"] = price
             ss["entry_amount"] = filled * price
             ss["entry_date"] = today_key_et()
-            ss["entry_qty"] = filled
             upsert_open_position(sym, price, today_key_et(), filled, filled * price,
                                  strategy, estimated=False)
     return still
@@ -2229,8 +2253,9 @@ def run_live_cycle(
         # Records unreadable: nothing is sold this run, and a person is told.
         owned_status, owned_qty = bot_owned_quantity(sym, sym_state(state, sym))
         if owned_status == "unreadable":
-            msg = (f"{sym}: the bot's position records could not be read, so it "
-                   f"cannot tell its shares from the owner's. No exit this run.")
+            msg = (f"{sym}: the bot's position records could not be read, or a ledger "
+                   f"write failed earlier (ledger_blocked={sym_state(state, sym).get('ledger_blocked')!r}), "
+                   f"so it cannot tell its shares from the owner's. No exit this run.")
             append_log(log_file, "OWNED_QTY_UNREADABLE", symbol=sym, details=msg)
             print_status("OWNED_QTY_UNREADABLE", msg)
             monitor.log_error("owned_qty_unreadable", RuntimeError(msg), symbol=sym,
@@ -2387,6 +2412,8 @@ def run_live_cycle(
                 notify_sell(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"],
                             snap["value"], "lockdown")
                 close_position(sym, snap["last"], snap["pnl_pct"], snap["pnl_usd"], "lockdown")
+                for _k in _ENTRY_STATE_KEYS:
+                    sym_state(state, sym).pop(_k, None)
             except Exception:
                 pass
         save_state(state)
@@ -3281,7 +3308,6 @@ def run_live_cycle(
             sstate["entry_price"] = price
             sstate["entry_amount"] = alloc_value
             sstate["entry_date"] = today_key_et()
-            sstate["entry_qty"] = qty
 
             # Public's average fill price (more accurate than Polygon close)
             fill_price = fill["price"]
