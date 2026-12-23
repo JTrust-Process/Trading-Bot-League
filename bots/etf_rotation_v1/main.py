@@ -174,12 +174,13 @@ def _live_open_position(
     fallback_price: float,
     reason: str,
 ) -> Optional[float]:
-    """Place a real market BUY for `dollars` of `symbol`. Returns qty on
-    success, None if risk refused or the order failed.
+    """Place a real market BUY for `dollars` of `symbol`. Returns the filled
+    quantity when the order FILLED, None otherwise (risk refused, order
+    failed, rejected, partly filled or still working: see _apply_order_outcome).
 
-    fallback_price is the bar close — used to compute qty when fill
-    discovery returns None (rare for market orders during market hours,
-    common in dry-run mode where no real order exists)."""
+    fallback_price is the bar close: used as the booked price only when
+    Public reports a fill without an average price (flagged as estimated),
+    and in dry-run mode where no real order exists."""
     ok, reason_code = risk.preflight(action="BUY", symbol=symbol, amount_usd=dollars)
     if not ok:
         league.log_event(
@@ -205,47 +206,42 @@ def _live_open_position(
         return None
 
     order_id = result["order_id"]
-    is_dry = bool((result.get("response") or {}).get("dry_run"))
+    pre_trade = result.get("pre_trade") or {}
 
-    # Fill discovery — skip for dry-run since no real order exists.
-    fill_price: Optional[float] = None
-    if not is_dry:
-        fill_price = equities.get_fill_price(order_id)
-    estimated = fill_price is None
-    if estimated:
-        fill_price = fallback_price
-    if not fill_price or fill_price <= 0:
-        league.log_event(
-            "ORDER_FAILED", symbol=symbol,
-            message="no_fill_price_and_no_fallback",
-            metadata={"order_id": order_id}, run_id=run_id,
+    if bool((result.get("response") or {}).get("dry_run")):
+        # Dry run: no real order exists, so there is no outcome to ask for.
+        # Unchanged behaviour: book as if filled at the bar close, flagged.
+        if not fallback_price or fallback_price <= 0:
+            league.log_event(
+                "ORDER_FAILED", symbol=symbol,
+                message="no_fill_price_and_no_fallback",
+                metadata={"order_id": order_id}, run_id=run_id,
+            )
+            return None
+        qty = dollars / fallback_price
+        league.log_trade(
+            symbol=symbol, side="BUY", asset_class="etf",
+            quantity=qty, price=fallback_price, amount_usd=dollars,
+            reason=reason, strategy="etf_rotation_v1",
+            is_paper=False, order_id=order_id, run_id=run_id,
+            metadata={"fill_price_estimated": True, "dry_run": True,
+                      "pre_trade": pre_trade},
         )
-        return None
+        league.upsert_position(
+            symbol=symbol, asset_class="etf", status="open",
+            quantity=qty, entry_price=fallback_price, entry_at=_utcnow_iso(),
+            amount_usd=dollars, is_paper=False, metadata={"dry_run": True},
+        )
+        return qty
 
-    qty = dollars / fill_price
-
-    # Preflight estimates (cost, fees, buying-power requirement) come back
-    # on result["pre_trade"]. Persist them alongside the trade so the
-    # economics are queryable in Supabase rather than living only in
-    # ephemeral Fly logs. See league_core/public_api/equities.py.
-    league.log_trade(
-        symbol=symbol, side="BUY", asset_class="etf",
-        quantity=qty, price=fill_price, amount_usd=dollars,
-        reason=reason, strategy="etf_rotation_v1",
-        is_paper=False, order_id=order_id, run_id=run_id,
-        metadata={
-            "fill_price_estimated": estimated,
-            "dry_run":              is_dry,
-            "pre_trade":            result.get("pre_trade") or {},
-        },
+    outcome = equities.get_order_outcome(order_id)
+    done = _apply_order_outcome(
+        run_id, symbol, side="BUY", order_id=order_id, outcome=outcome,
+        booked_qty=0.0, position_qty=0.0, entry_price=None,
+        fallback_price=fallback_price, reason=reason,
+        submitted_qty=None, pre_trade=pre_trade, pos_metadata=None,
     )
-    league.upsert_position(
-        symbol=symbol, asset_class="etf", status="open",
-        quantity=qty, entry_price=fill_price, entry_at=_utcnow_iso(),
-        amount_usd=dollars, is_paper=False,
-        metadata={"dry_run": True} if is_dry else None,
-    )
-    return qty
+    return outcome["filled_quantity"] if done else None
 
 
 def _live_close_position(
@@ -255,9 +251,19 @@ def _live_close_position(
     entry_price: float,
     fallback_exit_price: float,
     reason: str,
+    *,
+    recorded_qty: Optional[float] = None,
+    pos_metadata: Optional[dict] = None,
 ) -> Optional[Tuple[float, float]]:
     """Place a real market SELL of `qty` shares of `symbol`. Returns
-    (pnl_usd, pnl_pct) on success, None if risk refused or order failed."""
+    (pnl_usd, pnl_pct) when the order FILLED and the position is closed;
+    None otherwise (risk refused, order failed, rejected, partly filled or
+    still working).
+
+    `recorded_qty` is the quantity on the open bot_positions row (defaults
+    to `qty`). It can exceed `qty` when the sell is capped below the ledger
+    quantity; whatever the order fills is booked against that row."""
+    recorded = float(recorded_qty) if recorded_qty is not None else float(qty)
     notional_for_risk = float(qty) * float(fallback_exit_price)
     ok, reason_code = risk.preflight(action="SELL", symbol=symbol,
                                      amount_usd=notional_for_risk)
@@ -285,41 +291,262 @@ def _live_close_position(
         return None
 
     order_id = result["order_id"]
-    is_dry = bool((result.get("response") or {}).get("dry_run"))
+    pre_trade = result.get("pre_trade") or {}
 
-    exit_price: Optional[float] = None
-    if not is_dry:
-        exit_price = equities.get_fill_price(order_id)
-    estimated = exit_price is None
-    if estimated:
+    if bool((result.get("response") or {}).get("dry_run")):
+        # Dry run: unchanged behaviour, book the full close at the bar close.
         exit_price = fallback_exit_price
+        if exit_price and entry_price > 0:
+            pnl_usd = (exit_price - entry_price) * qty
+            pnl_pct = (exit_price / entry_price) - 1.0
+        else:
+            pnl_usd, pnl_pct = 0.0, 0.0
+        league.log_trade(
+            symbol=symbol, side="SELL", asset_class="etf",
+            quantity=qty, price=exit_price,
+            amount_usd=(exit_price or 0.0) * qty,
+            pnl_usd=pnl_usd, pnl_pct=pnl_pct,
+            reason=reason, strategy="etf_rotation_v1",
+            is_paper=False, order_id=order_id, run_id=run_id,
+            metadata={"fill_price_estimated": True, "dry_run": True,
+                      "pre_trade": pre_trade},
+        )
+        league.close_position(
+            symbol=symbol, exit_price=exit_price, exit_at=_utcnow_iso(),
+            pnl_usd=pnl_usd, pnl_pct=pnl_pct, close_reason=reason,
+        )
+        return (pnl_usd, pnl_pct)
 
-    if exit_price and entry_price > 0:
-        pnl_usd = (exit_price - entry_price) * qty
-        pnl_pct = (exit_price / entry_price) - 1.0
-    else:
-        pnl_usd = 0.0
-        pnl_pct = 0.0
-
-    # See _live_open_position for why pre_trade is persisted here.
-    league.log_trade(
-        symbol=symbol, side="SELL", asset_class="etf",
-        quantity=qty, price=exit_price,
-        amount_usd=(exit_price or 0.0) * qty,
-        pnl_usd=pnl_usd, pnl_pct=pnl_pct,
-        reason=reason, strategy="etf_rotation_v1",
-        is_paper=False, order_id=order_id, run_id=run_id,
-        metadata={
-            "fill_price_estimated": estimated,
-            "dry_run":              is_dry,
-            "pre_trade":            result.get("pre_trade") or {},
-        },
+    outcome = equities.get_order_outcome(order_id)
+    done = _apply_order_outcome(
+        run_id, symbol, side="SELL", order_id=order_id, outcome=outcome,
+        booked_qty=0.0, position_qty=recorded, entry_price=entry_price,
+        fallback_price=fallback_exit_price, reason=reason,
+        submitted_qty=float(qty), pre_trade=pre_trade,
+        pos_metadata=pos_metadata,
     )
-    league.close_position(
-        symbol=symbol, exit_price=exit_price, exit_at=_utcnow_iso(),
-        pnl_usd=pnl_usd, pnl_pct=pnl_pct, close_reason=reason,
-    )
+    if not done:
+        return None
+    filled = outcome["filled_quantity"]
+    px = outcome["average_price"] or fallback_exit_price
+    pnl_usd = (px - entry_price) * filled if entry_price > 0 else 0.0
+    pnl_pct = (px / entry_price) - 1.0 if entry_price > 0 else 0.0
     return (pnl_usd, pnl_pct)
+
+
+# ── Order outcome bookkeeping (added 2026-12-23, review F2/F7) ─────────────
+#
+# Public's HTTP 200 on POST /order confirms SUBMISSION only. Until this
+# change the bot booked every accepted order as a complete fill: a sell
+# that Public later rejected closed the position row and booked a profit
+# or loss; the bot then stopped tracking shares it still held. Quantity
+# was also booked as dollars / price instead of what actually filled.
+#
+# Now every live order is booked from its outcome (equities.get_order_outcome):
+#   filled   -> book the filled quantity at Public's average price
+#   partial  -> book the filled part; the position row keeps the rest
+#   failed   -> book nothing; ORDER_NOT_FILLED
+#   pending  -> book nothing yet; the row carries metadata.pending_order and
+#               the next cycle resolves it before placing anything new
+#               (_reconcile_pending_orders)
+# A BUY that is still working gets an open row with quantity 0 so the next
+# cycle does not buy the same symbol again.
+
+_DUST_QTY = 1e-5   # below Public's 5-decimal quantity: unsellable remainder
+
+
+def _apply_order_outcome(
+    run_id: Optional[str],
+    symbol: str,
+    *,
+    side: str,
+    order_id: str,
+    outcome: dict,
+    booked_qty: float,
+    position_qty: float,
+    entry_price: Optional[float],
+    fallback_price: Optional[float],
+    reason: str,
+    submitted_qty: Optional[float],
+    pre_trade: Optional[dict],
+    pos_metadata: Optional[dict],
+) -> bool:
+    """Book what `outcome` says happened beyond `booked_qty` already booked.
+    Returns True only when the order FILLED completely (and, for a SELL,
+    the position row is closed)."""
+    status = outcome["status"]
+    filled = float(outcome["filled_quantity"] or 0.0)
+    new_qty = filled - float(booked_qty or 0.0)
+    price = outcome["average_price"]
+    estimated = price is None
+    if estimated:
+        price = fallback_price if fallback_price and fallback_price > 0 else None
+    pending = not outcome["terminal"]
+    meta = {k: v for k, v in (pos_metadata or {}).items() if k != "pending_order"}
+    meta["order_status"] = status
+    if pending:
+        meta["pending_order"] = {"order_id": order_id, "side": side,
+                                 "booked_qty": filled,
+                                 "submitted_qty": submitted_qty}
+    trade_meta = {"fill_price_estimated": estimated, "dry_run": False,
+                  "order_status": status, "pre_trade": pre_trade or {}}
+
+    if new_qty > 1e-12 and price is None:
+        # Filled but no usable price at all: book nothing, keep the order
+        # pending so a later cycle can price it.
+        league.log_event(
+            "ORDER_UNPRICED", symbol=symbol,
+            message=f"{side} {order_id} filled {filled} with no price",
+            metadata={"order_id": order_id, "status": status}, run_id=run_id,
+        )
+        meta["pending_order"] = {"order_id": order_id, "side": side,
+                                 "booked_qty": booked_qty,
+                                 "submitted_qty": submitted_qty}
+        if side == "BUY" and position_qty <= 0 and booked_qty <= 0:
+            league.upsert_position(symbol=symbol, asset_class="etf",
+                                   status="open", quantity=0.0,
+                                   entry_at=_utcnow_iso(), amount_usd=0.0,
+                                   is_paper=False, metadata=meta)
+        else:
+            league.upsert_position(symbol=symbol, asset_class="etf",
+                                   status="open", quantity=position_qty,
+                                   entry_price=entry_price,
+                                   amount_usd=(entry_price or 0.0) * position_qty,
+                                   is_paper=False, metadata=meta)
+        return False
+
+    if side == "BUY":
+        # position_qty includes what this order already booked (booked_qty).
+        base = max(float(position_qty or 0.0) - float(booked_qty or 0.0), 0.0)
+        total = base + filled
+        if new_qty > 1e-12:
+            _book_fill(run_id, symbol, "BUY", order_id, filled, price,
+                       booked_qty, None, None, reason, trade_meta)
+        if total > 1e-12 or pending:
+            if filled > 0 and price:
+                entry = ((entry_price or 0.0) * base + filled * price) / total \
+                    if base > 0 else price
+            else:
+                entry = entry_price
+            league.upsert_position(
+                symbol=symbol, asset_class="etf", status="open",
+                quantity=total, entry_price=entry,
+                entry_at=_utcnow_iso() if base <= 0 and booked_qty <= 0 else None,
+                amount_usd=(entry or 0.0) * total, is_paper=False, metadata=meta,
+            )
+        elif booked_qty <= 0 and base <= 0:
+            # Terminal, nothing filled. A zero-quantity placeholder row may
+            # exist from an earlier pending cycle: close it as unfilled.
+            league.close_position(symbol=symbol, exit_at=_utcnow_iso(),
+                                  pnl_usd=0.0, pnl_pct=0.0,
+                                  close_reason="order_not_filled")
+    else:  # SELL
+        remaining = float(position_qty or 0.0) - filled
+        if new_qty > 1e-12:
+            pnl_usd = ((price - entry_price) * filled) if entry_price else 0.0
+            pnl_pct = ((price / entry_price) - 1.0) if entry_price else 0.0
+            _book_fill(run_id, symbol, "SELL", order_id, filled, price,
+                       booked_qty, pnl_usd, pnl_pct, reason, trade_meta)
+        whole_order = (outcome["outcome"] == equities.OUTCOME_FILLED and (
+            submitted_qty is None or filled >= float(submitted_qty) - 1e-9))
+        if not pending and filled > 0 and (whole_order or remaining < _DUST_QTY):
+            pnl_usd = ((price - entry_price) * filled) if entry_price else 0.0
+            pnl_pct = ((price / entry_price) - 1.0) if entry_price else 0.0
+            league.close_position(
+                symbol=symbol, exit_price=price, exit_at=_utcnow_iso(),
+                pnl_usd=pnl_usd, pnl_pct=pnl_pct, close_reason=reason,
+            )
+            if remaining >= _DUST_QTY:
+                league.log_event(
+                    "POSITION_RESIDUAL", symbol=symbol,
+                    message=(f"closed after SELL filled {filled}; ledger had "
+                             f"{position_qty} (difference {remaining:.8f} not "
+                             f"sold)"),
+                    metadata={"order_id": order_id, "recorded_qty": position_qty,
+                              "filled_qty": filled}, run_id=run_id,
+                )
+        else:
+            league.upsert_position(
+                symbol=symbol, asset_class="etf", status="open",
+                quantity=max(remaining, 0.0), entry_price=entry_price,
+                amount_usd=(entry_price or 0.0) * max(remaining, 0.0),
+                is_paper=False, metadata=meta,
+            )
+
+    if outcome["outcome"] == equities.OUTCOME_FILLED and not pending:
+        return True
+    event = {equities.OUTCOME_PARTIAL: "ORDER_PARTIAL",
+             equities.OUTCOME_FAILED: "ORDER_NOT_FILLED",
+             equities.OUTCOME_PENDING: "ORDER_PENDING"}.get(outcome["outcome"],
+                                                            "ORDER_PENDING")
+    league.log_event(
+        event, symbol=symbol,
+        message=f"{side} {order_id} status={status} filled={filled}",
+        metadata={"order_id": order_id, "side": side, "status": status,
+                  "filled_qty": filled, "submitted_qty": submitted_qty,
+                  "reject_reason": outcome.get("reject_reason")},
+        run_id=run_id,
+    )
+    print(f"[etf]   {side} {symbol} {event}: status={status} filled={filled}")
+    return False
+
+
+def _book_fill(run_id, symbol, side, order_id, filled, price, booked_qty,
+               pnl_usd, pnl_pct, reason, trade_meta) -> None:
+    """One bot_trades row per order, holding the order's CUMULATIVE fill
+    (Public's averagePrice is the average over all fills so far)."""
+    if booked_qty and booked_qty > 0:
+        league.update_trade_fill(
+            order_id, quantity=filled, price=price, amount_usd=filled * price,
+            pnl_usd=pnl_usd, pnl_pct=pnl_pct, metadata=trade_meta,
+        )
+        return
+    league.log_trade(
+        symbol=symbol, side=side, asset_class="etf",
+        quantity=filled, price=price, amount_usd=filled * price,
+        pnl_usd=pnl_usd, pnl_pct=pnl_pct,
+        reason=reason, strategy="etf_rotation_v1", is_paper=False,
+        order_id=order_id, run_id=run_id, metadata=trade_meta,
+    )
+
+
+def _reconcile_pending_orders(run_id: Optional[str]) -> Optional[int]:
+    """Resolve orders a previous cycle left working (metadata.pending_order).
+    Returns how many are still unresolved, or None if the ledger could not
+    be read. Callers must not place new orders unless this returns 0."""
+    cfg = league._config()  # noqa: SLF001 - intentional reuse
+    if cfg is None:
+        return 0
+    open_symbols = league.get_open_symbols(asset_class="etf")
+    if open_symbols is None:
+        return None
+    unresolved = 0
+    for sym in open_symbols:
+        pos = league._get_open_position(cfg, sym)  # noqa: SLF001
+        if not pos:
+            continue
+        meta = pos.get("metadata") or {}
+        pend = meta.get("pending_order") if isinstance(meta, dict) else None
+        if not isinstance(pend, dict) or not pend.get("order_id"):
+            continue
+        outcome = equities.get_order_outcome(str(pend["order_id"]))
+        entry = float(pos.get("entry_price") or 0.0) or None
+        _apply_order_outcome(
+            run_id, sym, side=str(pend.get("side") or "SELL").upper(),
+            order_id=str(pend["order_id"]), outcome=outcome,
+            booked_qty=float(pend.get("booked_qty") or 0.0),
+            position_qty=float(pos.get("quantity") or 0.0)
+                + (float(pend.get("booked_qty") or 0.0)
+                   if str(pend.get("side") or "").upper() == "SELL" else 0.0),
+            entry_price=entry,
+            fallback_price=_fetch_close(sym) if outcome["average_price"] is None else None,
+            reason="pending_order_resolved",
+            submitted_qty=pend.get("submitted_qty"),
+            pre_trade=None, pos_metadata=meta,
+        )
+        if not outcome["terminal"]:
+            unresolved += 1
+    return unresolved
 
 
 # ── Mark-to-market (added 2026-08-08) ──────────────────────────────────────
@@ -438,6 +665,24 @@ def run_cycle() -> str:
     print(f"[etf] league run_id={run_id}")
 
     try:
+        if mode == "live":
+            # Resolve orders an earlier cycle left working before deciding
+            # anything new (review F2, 2026-12-23).
+            unresolved = _reconcile_pending_orders(run_id)
+            if unresolved:
+                print(f"[etf] {unresolved} order(s) still pending; no new orders this cycle")
+                league.log_event(
+                    "ORDERS_PENDING",
+                    message=f"{unresolved} order(s) still working; rebalance deferred",
+                    run_id=run_id,
+                )
+                final_status = "warning"
+                error_count += 1
+                return final_status
+            # Reconciliation may have closed or filled rows: re-derive the
+            # held set from the ledger rather than the pre-reconcile read.
+            s = bot_state.load_state(default_capital=PAPER_CAPITAL_DEFAULT)
+
         spy_bars = get_public_bars("SPY", period=BARS_PERIOD)
         if not spy_bars:
             print("[etf] WARN: could not fetch SPY bars; aborting cycle")
@@ -535,6 +780,7 @@ def run_cycle() -> str:
                     result = _live_close_position(
                         run_id, sym, qty, entry_price, price,
                         reason="regime_change",
+                        pos_metadata=pos.get("metadata") or {},
                     )
                     if result is None:
                         # risk refused or order failed — already logged, count as error.

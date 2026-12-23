@@ -105,6 +105,7 @@ Design rules:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 import uuid
@@ -725,6 +726,149 @@ def get_fill_price(order_id: str) -> Optional[float]:
     return None
 
 
+# ── Order outcome (added 2026-12-23, review F2/F7) ─────────────────────────
+#
+# Public's place-order docs: a 200 "confirms submission, not execution".
+# Callers used to book an accepted order as a complete fill. They now ask
+# for the order's outcome and book only the quantity Public reports filled.
+#
+# Statuses (GET /order/{id}): NEW, PARTIALLY_FILLED, CANCELLED,
+# QUEUED_CANCELLED, FILLED, REJECTED, PENDING_REPLACE, PENDING_CANCEL,
+# EXPIRED, REPLACED. `filledQuantity` and `averagePrice` are present once the
+# order has traded.
+
+ORDER_TERMINAL_STATUSES = frozenset({
+    "FILLED", "CANCELLED", "QUEUED_CANCELLED", "REJECTED", "EXPIRED", "REPLACED",
+})
+
+OUTCOME_FILLED = "filled"      # terminal, whole quantity traded
+OUTCOME_PARTIAL = "partial"    # some quantity traded (terminal or still working)
+OUTCOME_FAILED = "failed"      # terminal, nothing traded
+OUTCOME_PENDING = "pending"    # still working (or unknown), nothing traded yet
+
+
+def _positive_finite(v: Any) -> float:
+    """float(v) if it is a finite number > 0, else 0.0."""
+    f = _to_float(v)
+    return f if f is not None and math.isfinite(f) and f > 0 else 0.0
+
+
+def classify_order(data: Any) -> dict[str, Any]:
+    """Pure: turn one GET /order/{id} body into an outcome dict.
+
+    {"outcome", "status", "filled_quantity", "average_price", "terminal",
+     "reject_reason"}. Anything unparseable is PENDING with 0 filled, so a
+    caller never books a trade it cannot see."""
+    d = data if isinstance(data, dict) else {}
+    status = str(d.get("status") or d.get("orderStatus") or "").upper()
+    filled = _positive_finite(d.get("filledQuantity"))
+    avg = _extract_fill_price(d) if filled > 0 else None
+    if avg is not None and not math.isfinite(avg):
+        avg = None
+    terminal = status in ORDER_TERMINAL_STATUSES
+    if status == "FILLED" and filled <= 0:
+        # FILLED without a filledQuantity: trust the ordered quantity only
+        # when Public states one. Otherwise we cannot book it.
+        filled = _positive_finite(d.get("quantity"))
+        avg = _extract_fill_price(d) if filled > 0 else None
+        if avg is not None and not math.isfinite(avg):
+            avg = None
+    if status == "FILLED" and filled > 0:
+        outcome = OUTCOME_FILLED
+    elif filled > 0:
+        outcome = OUTCOME_PARTIAL
+    elif terminal:
+        outcome = OUTCOME_FAILED
+    else:
+        outcome = OUTCOME_PENDING
+    return {
+        "outcome": outcome,
+        "status": status or "UNKNOWN",
+        "filled_quantity": filled,
+        "average_price": avg,
+        "terminal": terminal,
+        "reject_reason": d.get("rejectReason"),
+    }
+
+
+def get_order_outcome(order_id: str) -> dict[str, Any]:
+    """Poll GET /order/{order_id} until the order is terminal or polling
+    runs out. Returns classify_order() of the last body seen; PENDING with
+    0 filled if Public never answered."""
+    last = classify_order(None)
+    if requests is None or not order_id:
+        return last
+    account_id = auth.get_account_id()
+    if not account_id:
+        return last
+    url = f"{ORDER_URL_TMPL.format(account_id=account_id)}/{order_id}"
+    for attempt in range(FILL_POLL_ATTEMPTS):
+        if attempt > 0:
+            time.sleep(FILL_POLL_BACKOFF_SECONDS)
+        headers = auth.auth_headers(force_refresh=(attempt == 1))
+        if headers is None:
+            break
+        try:
+            resp = requests.get(url, headers=headers, timeout=15.0)
+        except requests.RequestException as e:
+            _print(f"order poll attempt {attempt+1} network error: {e}")
+            continue
+        if resp.status_code != 200:
+            _print(f"order poll attempt {attempt+1} status={resp.status_code}")
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            continue
+        last = classify_order(data)
+        if last["terminal"]:
+            break
+    return last
+
+
+def get_held_quantity(symbol: str) -> Optional[float]:
+    """Quantity of `symbol` the account holds, from portfolio v2.
+    0.0 when the account holds none; None when it can't be determined
+    (caller must treat None as 'unknown', never as 'zero' or 'plenty')."""
+    if requests is None or not symbol:
+        return None
+    account_id = auth.get_account_id()
+    if not account_id:
+        return None
+    headers = auth.auth_headers()
+    if headers is None:
+        return None
+    try:
+        resp = requests.get(
+            PORTFOLIO_URL_TMPL.format(account_id=account_id),
+            headers=headers,
+            timeout=PREFLIGHT_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        _print(f"portfolio fetch failed: {e!r}")
+        return None
+    if resp.status_code != 200:
+        _print(f"portfolio fetch status={resp.status_code}")
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    positions = (data or {}).get("positions")
+    if not isinstance(positions, list):
+        return None
+    total = 0.0
+    for p in positions:
+        inst = (p or {}).get("instrument") or {}
+        if str(inst.get("symbol") or "").upper() != symbol.upper():
+            continue
+        q = _to_float((p or {}).get("quantity"))
+        if q is None or not math.isfinite(q) or q < 0:
+            return None
+        total += q
+    return total
+
+
 def _extract_fill_price(data: dict[str, Any]) -> Optional[float]:
     """Scan a /order/{id} response dict for any known fill-price field.
     Top-level first, then a few common nested objects."""
@@ -764,6 +908,9 @@ __all__ = [
     "place_market_buy",
     "place_market_sell",
     "get_fill_price",
+    "get_order_outcome",
+    "classify_order",
+    "get_held_quantity",
     "deterministic_order_id",
     # Pre-trade safety
     "preflight_single_leg",

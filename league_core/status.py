@@ -29,6 +29,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import quote
 
 try:
     import requests
@@ -338,6 +339,37 @@ def log_trade(
         "metadata":    metadata or {},
     }
     _post(cfg, "bot_trades", [row], upsert=False)
+
+
+def update_trade_fill(
+    order_id: str,
+    *,
+    quantity: float,
+    price: Optional[float],
+    amount_usd: Optional[float],
+    pnl_usd: Optional[float] = None,
+    pnl_pct: Optional[float] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Update the bot_trades row for `order_id` to the order's cumulative
+    fill. bot_trades holds one row per (bot_id, order_id) (unique index), so
+    an order that fills over several cycles updates its row instead of
+    inserting another. Added 2026-12-23 (review F2). Fail-silent."""
+    cfg = _config()
+    if cfg is None or not order_id:
+        return False
+    patch: dict[str, Any] = {
+        "quantity":   quantity,
+        "price":      price,
+        "amount_usd": amount_usd,
+        "pnl_usd":    pnl_usd,
+        "pnl_pct":    pnl_pct,
+    }
+    if metadata is not None:
+        patch["metadata"] = metadata
+    oid = quote(str(order_id), safe="")
+    return _patch(cfg, "bot_trades",
+                  f"bot_id=eq.{quote(cfg['bot_id'], safe='')}&order_id=eq.{oid}", patch)
 
 
 def log_event(
@@ -770,6 +802,7 @@ __all__ = [
     "log_event",
     "upsert_position",
     "close_position",
+    "update_trade_fill",
     "get_open_symbols",
     "get_bot_mode",
     "log_research_score",
