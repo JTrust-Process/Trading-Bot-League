@@ -282,6 +282,48 @@ def main() -> int:
         check(f"R2 {strat} exit passes cooldown_days to confirm_sell",
               bool(m) and "cooldown_days=loss_cooldown_days" in m.group(0), m.group(0) if m else "not found")
 
+    # Round 3: the bot sells only what its own records say it bought.
+    class _Q:
+        def __init__(self, db, fail):
+            self.db, self.fail, self.f, self.upd = db, fail, [], None
+        def select(self, *a): return self
+        def eq(self, k, v): self.f.append((k, v)); return self
+        def update(self, v): self.upd = v; return self
+        def execute(self):
+            if self.fail:
+                raise RuntimeError("positions outage")
+            hit = [r for r in self.db if all(r.get(k) == v for k, v in self.f)]
+            if self.upd:
+                for r in hit:
+                    r.update(self.upd)
+            return types.SimpleNamespace(data=hit)
+    class _SB:
+        def __init__(self, rows, fail=False): self.rows, self.fail = rows, fail
+        def table(self, t): return _Q(self.rows, self.fail)
+    saved_sb = bot.supabase
+    rows = [{"symbol": "SCHD", "status": "open", "quantity": 0.2}]
+    bot.supabase = _SB(rows)
+    check("owned qty: record row -> ok 0.2", bot.bot_owned_quantity("SCHD", {}) == ("ok", 0.2))
+    check("owned qty: state entry_qty smaller -> smaller wins",
+          bot.bot_owned_quantity("SCHD", {"entry_qty": 0.1}) == ("ok", 0.1))
+    check("owned qty: no record of buying -> none", bot.bot_owned_quantity("SGOV", {}) == ("none", 0.0))
+    check("owned qty: state only (row write failed at buy) -> ok",
+          bot.bot_owned_quantity("SGOV", {"entry_qty": 0.3}) == ("ok", 0.3))
+    ss3 = {"entry_qty": 0.2}
+    bot.reduce_recorded_quantity("SCHD", ss3, 0.05)
+    check("partial sell lowers both records", abs(ss3["entry_qty"] - 0.15) < 1e-12
+          and abs(rows[0]["quantity"] - 0.15) < 1e-12, f"{ss3} {rows}")
+    bot.supabase = _SB(rows, fail=True)
+    check("owned qty: records unreadable -> unreadable (never the broker qty)",
+          bot.bot_owned_quantity("SCHD", {"entry_qty": 0.2}) == ("unreadable", 0.0))
+    bot.supabase = None
+    check("owned qty: no database client -> unreadable", bot.bot_owned_quantity("SCHD", {})[0] == "unreadable")
+    bot.supabase = saved_sb
+    src_all = inspect.getsource(bot.run_live_cycle)
+    check("exit snapshots are gated on bot_owned_quantity before any sell",
+          src_all.find("bot_owned_quantity(") != -1
+          and src_all.find("bot_owned_quantity(") < src_all.find("place_market_sell_quantity("))
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 

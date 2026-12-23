@@ -5,7 +5,7 @@ import csv
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, date
-from typing import Optional, Dict, Any, List, cast
+from typing import Optional, Dict, Any, List, Tuple, cast
 
 import requests
 from dotenv import load_dotenv
@@ -573,6 +573,66 @@ def get_open_position(symbol: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         print_status("POSITIONS_ERROR", f"get failed for {symbol}: {e}")
         return None
+
+
+def read_open_position_row(symbol: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """(read_ok, row). Unlike get_open_position, a failed read is told apart
+    from "no open row": (False, None) means the bot cannot know what it owns."""
+    global supabase
+    if supabase is None:
+        return False, None
+    try:
+        result = supabase.table("positions").select("*").eq("symbol", symbol).eq("status", "open").execute()
+        rows = result.data or []
+        return True, (cast(Dict[str, Any], rows[0]) if rows else None)
+    except Exception as e:
+        print_status("POSITIONS_ERROR", f"read failed for {symbol}: {e}")
+        return False, None
+
+
+# Round 3 (2026-12-23): the bot sells only what its own records say it bought.
+# Public reports one holding per symbol for the whole account, including any
+# shares the owner bought by hand. Selling the broker's quantity sold those
+# too.
+def bot_owned_quantity(symbol: str, sstate: Dict[str, Any]) -> Tuple[str, float]:
+    """("ok", qty) from the bot's records; ("none", 0) when it has no record
+    of buying the symbol; ("unreadable", 0) when its records cannot be read.
+    Two records exist (the positions row and state entry_qty); the smaller
+    wins, so a missed decrement in one never lets the bot sell extra."""
+    ok, row = read_open_position_row(symbol)
+    if not ok:
+        return "unreadable", 0.0
+    vals = []
+    if row:
+        q = _pos_finite(row.get("quantity"))
+        if q > 0:
+            vals.append(q)
+    sq = _pos_finite(sstate.get("entry_qty"))
+    if sq > 0:
+        vals.append(sq)
+    if not vals:
+        return "none", 0.0
+    return "ok", min(vals)
+
+
+def reduce_recorded_quantity(symbol: str, sstate: Dict[str, Any], sold: float) -> None:
+    """A SELL filled `sold` shares but the position stays open: lower both
+    records so the next exit cannot sell the owner's shares instead."""
+    if sold <= 0:
+        return
+    sq = _pos_finite(sstate.get("entry_qty"))
+    ok, row = read_open_position_row(symbol)
+    rq = _pos_finite(row.get("quantity")) if (ok and row) else 0.0
+    base = min(v for v in (sq, rq) if v > 0) if (sq > 0 or rq > 0) else 0.0
+    left = max(0.0, round(base - sold, 8))
+    sstate["entry_qty"] = left
+    if ok and row:
+        try:
+            supabase.table("positions").update({
+                "quantity": left, "updated_at": utcnow().isoformat(),
+            }).eq("symbol", symbol).eq("status", "open").execute()
+        except Exception as e:
+            print_status("POSITIONS_ERROR", f"quantity update failed for {symbol}: {e}")
 
 
 def close_position(
@@ -1550,7 +1610,7 @@ ORDER_TERMINAL_STATUSES = frozenset({
 _FILL_PRICE_KEYS = ("averagePrice", "avgFillPrice", "fillPrice", "averageFillPrice",
                     "filledPrice", "executedPrice", "avgPrice")
 _ENTRY_STATE_KEYS = ("entry_price", "entry_amount", "entry_day", "entry_date",
-                     "peak_value", "day_start_value")
+                     "entry_qty", "peak_value", "day_start_value")
 
 
 def _pos_finite(v: Any) -> float:
@@ -1653,7 +1713,9 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
             "cooldown_days": cooldown_days,
             "lookup_failures": 0 if o.get("found") else 1,
         }
-    elif side == "SELL" and booked > 0 and cooldown_days:
+    if side == "SELL" and booked > 0:
+        reduce_recorded_quantity(sym, sstate, booked)
+    if o["terminal"] and side == "SELL" and booked > 0 and cooldown_days:
         # A loss exit that partly filled before it ended: the shares sold at
         # a loss, so the cooldown applies as it would for a full fill (R2).
         trigger_cooldown(sstate, int(cooldown_days))
@@ -1665,6 +1727,7 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
         sstate["entry_price"] = price
         sstate["entry_amount"] = booked * price
         sstate["entry_date"] = today_key_et()
+        sstate["entry_qty"] = booked
         upsert_open_position(sym, price, today_key_et(), booked, booked * price,
                              strategy, estimated=False)
     details = (f"{side} order={order_id} status={o['status']} filled={filled} "
@@ -1744,6 +1807,8 @@ def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
                           pnl_pct=((price - entry) / entry) if entry else None,
                           pnl_usd=((price - entry) * new) if entry else None,
                           amount_usd=new * price, strategy=strategy)
+                if o["outcome"] != "filled":
+                    reduce_recorded_quantity(sym, ss, new)
             else:
                 log_trade(symbol=sym, side="BUY", entry_price=price, exit_price=None,
                           pnl_pct=None, pnl_usd=None, amount_usd=new * price,
@@ -1785,6 +1850,7 @@ def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
             ss["entry_price"] = price
             ss["entry_amount"] = filled * price
             ss["entry_date"] = today_key_et()
+            ss["entry_qty"] = filled
             upsert_open_position(sym, price, today_key_et(), filled, filled * price,
                                  strategy, estimated=False)
     return still
@@ -2142,6 +2208,37 @@ def run_live_cycle(
         if last_px is None:
             print_status("PRICE_FALLBACK", f"{sym} last_px=None from portfolio — pos keys={list(pos.keys())[:8]}")
 
+        # Exposure keeps counting the whole holding (unchanged, conservative).
+        total_pos_value += float(pos_value)
+
+        # Round 3: the bot manages and sells only the shares its own records
+        # say it bought. No record: the holding is the owner's, never sold.
+        # Records unreadable: nothing is sold this run, and a person is told.
+        owned_status, owned_qty = bot_owned_quantity(sym, sym_state(state, sym))
+        if owned_status == "unreadable":
+            msg = (f"{sym}: the bot's position records could not be read, so it "
+                   f"cannot tell its shares from the owner's. No exit this run.")
+            append_log(log_file, "OWNED_QTY_UNREADABLE", symbol=sym, details=msg)
+            print_status("OWNED_QTY_UNREADABLE", msg)
+            monitor.log_error("owned_qty_unreadable", RuntimeError(msg), symbol=sym,
+                              severity="critical")
+            continue
+        if owned_status == "none":
+            msg = (f"{sym}: account holds {qty} but the bot has no record of buying "
+                   f"it; treated as the owner's and never sold.")
+            append_log(log_file, "UNTRACKED_HOLDING", symbol=sym, details=msg)
+            print_status("UNTRACKED_HOLDING", msg)
+            monitor.log_error("untracked_holding", RuntimeError(msg), symbol=sym,
+                              severity="warning")
+            continue
+        if owned_qty < qty:
+            frac = owned_qty / qty
+            append_log(log_file, "MIXED_HOLDING", symbol=sym,
+                       details=f"account={qty} bot_owned={owned_qty}; only the bot's part is managed")
+            pos_value = float(pos_value) * frac
+            pnl_usd = (pnl_usd * frac) if pnl_usd is not None else None
+            qty = owned_qty
+
         snapshots.append({
             "symbol": sym,
             "pos": pos,
@@ -2152,7 +2249,6 @@ def run_live_cycle(
             "last": last_px,
             "avg_cost": avg_cost,
         })
-        total_pos_value += float(pos_value)
 
     total_exposure = total_pos_value / total_equity if total_equity > 0 else 0.0
 
@@ -3167,6 +3263,7 @@ def run_live_cycle(
             sstate["entry_price"] = price
             sstate["entry_amount"] = alloc_value
             sstate["entry_date"] = today_key_et()
+            sstate["entry_qty"] = qty
 
             # Public's average fill price (more accurate than Polygon close)
             fill_price = fill["price"]
