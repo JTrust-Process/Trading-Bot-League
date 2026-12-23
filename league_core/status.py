@@ -637,6 +637,43 @@ def get_open_symbols(
     return sorted({str(r["symbol"]).upper() for r in rows if r.get("symbol")})
 
 
+def get_open_positions(
+    asset_class: Optional[str] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """All open bot_positions rows for this bot, in ONE read, or None when
+    the read failed (never [] on failure). Added 2026-12-23 (re-check R4):
+    order reconciliation used to read each row separately and skipped a row
+    whose read failed, so a working order looked like "nothing pending"."""
+    cfg = _config()
+    if cfg is None or requests is None:
+        return None
+    qs = (f"bot_id=eq.{cfg['bot_id']}&status=eq.open"
+          f"&select=id,symbol,quantity,entry_price,amount_usd,is_paper,metadata")
+    if asset_class:
+        qs += f"&asset_class=eq.{asset_class}"
+    headers = {
+        "apikey": cfg["key"],
+        "Authorization": f"Bearer {cfg['key']}",
+        "Accept": "application/json",
+    }
+    try:
+        resp = requests.get(f"{cfg['url']}/rest/v1/bot_positions?{qs}",
+                            headers=headers, timeout=5.0)
+    except Exception as e:  # noqa: BLE001
+        _print(f"GET bot_positions open rows failed: {e!r}")
+        return None
+    if resp.status_code >= 400:
+        _print(f"GET bot_positions open rows status={resp.status_code}")
+        return None
+    try:
+        rows = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return None
+    return rows
+
+
 def _get_open_position(cfg: dict[str, str], symbol: str) -> Optional[dict[str, Any]]:
     """Fetch the open bot_positions row for (bot_id, symbol) or None.
     None means "no row" OR "read failed"; use read_open_position() where

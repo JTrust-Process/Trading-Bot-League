@@ -191,6 +191,64 @@ def main() -> int:
     bot.confirm_buy(c, {"orderId": "rb"}, "SPY", 15.0, "dip", log, ss)
     check("R3 BUY rejected with nothing filled: nothing booked or opened", not booked and not opened and not ss)
 
+    # ── Independent re-check R4: a working order survives a failed mirror write.
+    import copy
+
+    class Res:
+        def __init__(self, data):
+            self.data = data
+
+    class StateTable:
+        def __init__(self, rows, fail_write):
+            self.rows, self.fail_write = rows, fail_write
+
+        def select(self, *a, **k):
+            return self
+
+        def execute(self):
+            return Res(copy.deepcopy(self.rows))
+
+        def upsert(self, rows, **k):
+            if self.fail_write:
+                raise RuntimeError("bot_state write outage")
+            self.rows[:] = rows
+            return self
+
+    class SB:
+        def __init__(self, rows, fail_write):
+            self.t = StateTable(rows, fail_write)
+
+        def table(self, name):
+            return self.t
+
+    errs: list = []
+    bot.monitor = types.SimpleNamespace(log_event=lambda *a, **k: None,
+                                        log_error=lambda stage, e, **k: errs.append((stage, k.get("severity"))),
+                                        trade_count=0, error_count=0)
+    orig_sb, orig_file = bot.supabase, bot.STATE_FILE
+    try:
+        bot.STATE_FILE = os.path.join(tempfile.mkdtemp(), "state.json")
+        old = [{"symbol": "MSFT", "state": {"entry_price": 500.0}}]
+        bot.supabase = SB(old, fail_write=True)
+        st = {"symbols": {"MSFT": {"entry_price": 500.0, "pending_order": {
+            "order_id": "w1", "side": "SELL", "qty": 0.01, "submitted_at": "2026-12-23T01:00:00"}}}}
+        bot.save_state(st)
+        got = bot.load_state()
+        check("R4 mirror write failed, mirror returns the older row: pending SELL still known",
+              (got["symbols"].get("MSFT") or {}).get("pending_order", {}).get("order_id") == "w1", str(got))
+        check("R4 one copy saved: no critical alert", not any(s == "critical" for _, s in errs), str(errs))
+        bot.STATE_FILE = "/nonexistent-dir/state.json"
+        bot.save_state(st)
+        check("R4 working order saved nowhere: critical alert raised",
+              ("pending_order_not_saved", "critical") in errs, str(errs))
+        bot.STATE_FILE = os.path.join(tempfile.mkdtemp(), "state.json")
+        bot.supabase = SB([], fail_write=False)
+        errs.clear()
+        bot.save_state({"symbols": {"MSFT": {"entry_price": 1.0}}})
+        check("R4 no working order: normal save, no alert", not errs and bot.load_state()["symbols"]["MSFT"]["entry_price"] == 1.0)
+    finally:
+        bot.supabase, bot.STATE_FILE = orig_sb, orig_file
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 

@@ -716,12 +716,18 @@ def load_state() -> Dict[str, Any]:
                     if sym and isinstance(raw_state, dict):
                         symbols_state[sym] = raw_state
                 if symbols_state:
-                    return {"symbols": symbols_state}
+                    state = {"symbols": symbols_state}
+                    _merge_file_pending_orders(state)
+                    return state
         except Exception as e:
             print_status("STATE_LOAD_SUPABASE_ERROR", str(e))
             # fall through
 
     # 2. Local file fallback
+    return _load_state_file()
+
+
+def _load_state_file() -> Dict[str, Any]:
     if not os.path.exists(STATE_FILE):
         return {"symbols": {}}
     try:
@@ -734,13 +740,38 @@ def load_state() -> Dict[str, Any]:
         return {"symbols": {}}
 
 
+def _merge_file_pending_orders(state: Dict[str, Any]) -> None:
+    """Re-check R4 (2026-12-23). A working order is recorded in BOTH the local
+    file and the bot_state mirror. When the mirror write failed, the mirror
+    returned an older row without the order and the next run sold again (3
+    runs, 3 SELLs of the same stop-loss). A pending order known to either
+    copy is kept: the newer one wins when both have one."""
+    file_syms = (_load_state_file().get("symbols") or {})
+    for sym, fs in file_syms.items():
+        fp = fs.get("pending_order") if isinstance(fs, dict) else None
+        if not isinstance(fp, dict) or not fp.get("order_id"):
+            continue
+        ss = state["symbols"].setdefault(sym, {})
+        sp = ss.get("pending_order")
+        if not isinstance(sp, dict) or not sp.get("order_id") or \
+                str(fp.get("submitted_at") or "") > str(sp.get("submitted_at") or ""):
+            ss["pending_order"] = fp
+            print_status("STATE_PENDING_FROM_FILE", f"{sym} order={fp.get('order_id')}")
+
+
 def save_state(state: Dict[str, Any]) -> None:
     """
     Persist state to BOTH the local file (handy for local dev) AND Supabase
     (the only source that survives a fresh GHA runner). Failures on either
     side are logged but never crash the bot.
+
+    Re-check R4: when a working order is in state and NEITHER copy could be
+    written, the next run cannot know the order exists and may sell again.
+    That is reported as a critical error so the run is failed and alerts.
     """
     global supabase
+    file_ok = True
+    mirror_ok = supabase is not None
 
     # Local file (best-effort — directory may be read-only in some envs)
     try:
@@ -749,11 +780,30 @@ def save_state(state: Dict[str, Any]) -> None:
             json.dump(state, f, indent=2, sort_keys=True)
         os.replace(tmp, STATE_FILE)
     except Exception as e:
+        file_ok = False
         print_status("STATE_SAVE_FILE_ERROR", str(e))
 
-    # Supabase mirror
+    try:
+        mirror_ok = _save_state_mirror(state) and mirror_ok
+    finally:
+        pending = [sym for sym, ss in (state.get("symbols") or {}).items()
+                   if isinstance(ss, dict) and isinstance(ss.get("pending_order"), dict)]
+        if pending and not file_ok and not mirror_ok:
+            msg = (f"working order(s) for {pending} could not be saved anywhere; "
+                   f"the next run may not see them. Check Public before it runs.")
+            print_status("STATE_PENDING_NOT_SAVED", msg)
+            try:
+                monitor.log_error("pending_order_not_saved", RuntimeError(msg),
+                                  severity="critical")
+            except Exception:
+                pass
+
+
+def _save_state_mirror(state: Dict[str, Any]) -> bool:
+    """Write the bot_state mirror. True when written."""
+    global supabase
     if supabase is None:
-        return
+        return False
     try:
         symbols_state: Dict[str, Any] = state.get("symbols", {}) or {}
         rows = [
@@ -767,8 +817,10 @@ def save_state(state: Dict[str, Any]) -> None:
         ]
         if rows:
             supabase.table("bot_state").upsert(rows, on_conflict="symbol").execute()
+        return True
     except Exception as e:
         print_status("STATE_SAVE_SUPABASE_ERROR", str(e))
+        return False
 
 
 def sym_state(state: Dict[str, Any], symbol: str) -> Dict[str, Any]:

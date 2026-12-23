@@ -63,6 +63,11 @@ class FakeLeague:
         p = self.positions.get(symbol)
         return dict(p, id=symbol) if p else None
 
+    def get_open_positions(self, asset_class=None):
+        if not self.ledger_ok:
+            return None
+        return [dict(p, symbol=s, id=s) for s, p in sorted(self.positions.items())]
+
     def read_open_position(self, symbol, cfg=None):
         if not self.ledger_ok:
             return False, None

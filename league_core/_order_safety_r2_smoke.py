@@ -54,6 +54,7 @@ class Ledger:
         self.row_read_ok = True      # per-symbol read
         self.pos_write_ok = True
         self.trade_write_ok = True
+        self.fail_next_row_reads = 0  # one-off outage of the next N row reads
 
     def _config(self):
         return {"url": "http://fake.invalid", "key": "k", "bot_id": "etf_rotation_v1"}
@@ -79,6 +80,9 @@ class Ledger:
         return [dict(p, symbol=s, id=s) for s, p in sorted(self.positions.items())]
 
     def read_open_position(self, symbol, cfg=None):
+        if self.fail_next_row_reads > 0:
+            self.fail_next_row_reads -= 1
+            return False, None
         if not self.row_read_ok:
             return False, None
         p = self.positions.get(symbol)
@@ -272,8 +276,47 @@ def test_r1_holding_guard() -> None:
     check("R1 clean account: next cycle holds, no rebuy", buys(B) == 1 and st == "success", f"{st} {B.posts}")
 
 
+# ── R4 ──────────────────────────────────────────────────────────────────────
+
+def sells(broker: Broker) -> int:
+    return sum(1 for side, _, _ in broker.posts if side == "SELL")
+
+
+def test_r4_row_read_fails() -> None:
+    L, B = Ledger(), Broker(after="NEW")
+    lots(L, B)
+    M, _ = world(L, B)
+    M.run_cycle()
+    check("R4 setup: four exits submitted and still working", sells(B) == 4
+          and all((p.get("metadata") or {}).get("pending_order") for p in L.positions.values()), f"{B.posts}")
+    L.fail_next_row_reads = 4      # a brief outage: the next four row reads fail
+    st = M.run_cycle()
+    check("R4 brief row-read outage next cycle: no SELL resubmitted, run not success",
+          sells(B) == 4 and st in ("failed", "warning"),
+          f"{st} {B.posts}")
+    L.fail_next_row_reads = 0
+    L.row_read_ok = True; L.list_ok = False
+    st = M.run_cycle()
+    check("R4 list read fails: no SELL resubmitted, run failed", sells(B) == 4 and st == "failed", f"{st} {B.posts}")
+    L.list_ok = True
+    B.fill_all()
+    st = M.run_cycle()
+    check("R4 reads recover and orders filled: rows closed once, no extra SELL",
+          sells(B) == 4 and len(L.closed) == 4, f"{st} {B.posts} {L.closed}")
+
+
+def test_r4_exit_row_unreadable() -> None:
+    L, B = Ledger(), Broker()
+    lots(L, B)
+    M, _ = world(L, B)
+    L.row_read_ok = False
+    st = M.run_cycle()
+    check("R4/F6 exit row unreadable: no order at all, LEDGER_READ_FAILED, failed",
+          not B.posts and st == "failed" and "LEDGER_READ_FAILED" in L.events, f"{st} {B.posts} {L.events}")
+
+
 TESTS = [test_r1_position_writes_fail, test_r1_all_writes_fail, test_r1_post_timeout,
-         test_r1_holding_guard]
+         test_r1_holding_guard, test_r4_row_read_fails, test_r4_exit_row_unreadable]
 
 
 def main() -> int:

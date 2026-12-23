@@ -707,13 +707,16 @@ def _reconcile_pending_orders(run_id: Optional[str]) -> Optional[int]:
     cfg = league._config()  # noqa: SLF001 - intentional reuse
     if cfg is None:
         return 0
-    open_symbols = league.get_open_symbols(asset_class="etf")
-    if open_symbols is None:
+    # Re-check R4: one read for every open row. A failed read is "unknown"
+    # (None), never "nothing pending": skipping a row whose read failed let
+    # the cycle resubmit all four working SELLs.
+    rows = league.get_open_positions(asset_class="etf")
+    if rows is None:
         return None
     unresolved = 0
-    for sym in open_symbols:
-        pos = league._get_open_position(cfg, sym)  # noqa: SLF001
-        if not pos:
+    for pos in rows:
+        sym = str(pos.get("symbol") or "").upper()
+        if not sym:
             continue
         meta = pos.get("metadata") or {}
         pend = meta.get("pending_order") if isinstance(meta, dict) else None
@@ -1001,8 +1004,15 @@ def run_cycle() -> str:
                     trade_count += 1
                 continue
             # We need entry/quantity to compute pnl; pull it via the internal helper.
-            cfg = league._config()  # noqa: SLF001 - intentional reuse
-            pos = league._get_open_position(cfg, sym) if cfg else None  # noqa: SLF001
+            read_ok, pos = league.read_open_position(sym)
+            if not read_ok:
+                # Re-check R4 / F6: an unreadable row is not "no row".
+                league.log_event(
+                    "LEDGER_READ_FAILED", symbol=sym,
+                    message="open row unreadable; exit skipped", run_id=run_id,
+                )
+                error_count += 1
+                continue
             if pos and pos.get("quantity") and pos.get("entry_price"):
                 qty = float(pos["quantity"])
                 entry_price = float(pos["entry_price"])
