@@ -324,6 +324,50 @@ def main() -> int:
           src_all.find("bot_owned_quantity(") != -1
           and src_all.find("bot_owned_quantity(") < src_all.find("place_market_sell_quantity("))
 
+    # Round 3 (reviewer B4/B5): a lost answer to an order POST is not a refusal.
+    cl = object.__new__(bot.PublicClient)
+    cl.auth = types.SimpleNamespace(auth_headers=lambda: {})
+    real_post = bot.requests.post
+    pay = {"orderId": "u1"}
+    def _raise(*a, **k):
+        raise bot.requests.Timeout("synthetic")
+    def _resp(code, body=None):
+        r = types.SimpleNamespace(status_code=code, ok=code < 400, text="x")
+        def _j():
+            if body is None:
+                raise ValueError("no json")
+            return body
+        r.json = _j
+        def _rfs():
+            if code >= 400:
+                raise bot.requests.HTTPError(str(code))
+        r.raise_for_status = _rfs
+        return r
+    for label, post in (("timeout", _raise), ("503", lambda *a, **k: _resp(503)),
+                        ("408", lambda *a, **k: _resp(408)), ("unreadable 200", lambda *a, **k: _resp(200))):
+        bot.requests.post = post
+        got = cl._submit_order("A", pay, "SELL", "MSFT")
+        check(f"submission {label}: order id kept, submission_unknown, no raise",
+              got.get("orderId") == "u1" and got.get("submission_unknown") is True, str(got))
+    bot.requests.post = lambda *a, **k: _resp(400, {"m": "x"})
+    try:
+        cl._submit_order("A", pay, "SELL", "MSFT"); raised = False
+    except Exception:
+        raised = True
+    check("submission 400: definite refusal still raises", raised)
+    bot.requests.post = lambda *a, **k: _resp(200, {"orderId": "u1"})
+    got = cl._submit_order("A", pay, "SELL", "MSFT")
+    check("submission 200: normal result", got == {"orderId": "u1", "response": {"orderId": "u1"}}, str(got))
+    bot.requests.post = real_post
+    # The lost-answer order is then looked up, and Public not finding it yet
+    # records it as working instead of resending next run.
+    ss4: dict = {}
+    got = bot.confirm_sell(FakeClient({}), {"orderId": "u1", "submission_unknown": True},
+                           "MSFT", 0.01, "dynamic_sl", log, ss4, entry_price=500.0)
+    check("unknown submission not found yet: recorded as working (no resend)",
+          got is None and ss4.get("pending_order", {}).get("order_id") == "u1"
+          and ss4["pending_order"].get("lookup_failures") == 1, str(ss4))
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 

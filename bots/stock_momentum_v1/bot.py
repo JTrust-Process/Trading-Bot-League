@@ -1424,16 +1424,7 @@ class PublicClient:
         # position, no trade row. Runs AFTER the dry_run short-circuit so
         # dry runs stay offline.
         self.pre_trade_check_buy(symbol, notional)
-        resp = requests.post(
-            ORDER_URL_TMPL.format(accountId=account_id),
-            headers={**self.auth.auth_headers(), "Content-Type": "application/json"},
-            json=payload,
-            timeout=30,
-        )
-        if not resp.ok:
-            print_status("ORDER_RESPONSE_ERROR", f"BUY {symbol} status={resp.status_code} body={resp.text[:500]}")
-        resp.raise_for_status()
-        return {"orderId": order_id, "response": resp.json()}
+        return self._submit_order(account_id, payload, "BUY", symbol)
 
     def get_fill_price(self, order_id: str, log_file: str = "") -> Optional[float]:
         """
@@ -1547,6 +1538,45 @@ class PublicClient:
                 break
         return last
 
+    def _submit_order(self, account_id: str, payload: Dict[str, Any], side: str,
+                      symbol: str) -> Dict[str, Any]:
+        """POST one order. A definite refusal (4xx other than 408) raises as
+        before. When the answer is lost (network error, timeout, 408, 5xx,
+        unreadable 2xx) Public may still have accepted the order, so it
+        returns the orderId with submission_unknown=True instead of raising:
+        confirm_sell/confirm_buy then look the order up, and an order Public
+        cannot find yet is recorded as working (never resent; it escalates
+        after PENDING_LOOKUP_FAILURES_ESCALATE runs). Round 3, reviewer B4/B5."""
+        order_id = str(payload["orderId"])
+        why = ""
+        try:
+            resp = requests.post(
+                ORDER_URL_TMPL.format(accountId=account_id),
+                headers={**self.auth.auth_headers(), "Content-Type": "application/json"},
+                json=payload,
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            why = f"no answer ({type(e).__name__})"
+        else:
+            if resp.status_code == 408 or resp.status_code >= 500:
+                why = f"HTTP {resp.status_code}"
+            elif not resp.ok:
+                print_status("ORDER_RESPONSE_ERROR",
+                             f"{side} {symbol} status={resp.status_code} body={resp.text[:500]}")
+                resp.raise_for_status()
+            else:
+                try:
+                    return {"orderId": order_id, "response": resp.json()}
+                except ValueError:
+                    why = "unreadable 2xx answer"
+        print_status("ORDER_SUBMISSION_UNKNOWN",
+                     f"{side} {symbol} order={order_id}: {why}; looking it up, not resending")
+        monitor.log_error("order_submission_unknown",
+                          RuntimeError(f"{side} {order_id}: {why}"), symbol=symbol,
+                          severity="warning")
+        return {"orderId": order_id, "response": None, "submission_unknown": True}
+
     def place_market_sell_quantity(self, symbol: str, quantity: float) -> Dict[str, Any]:
         if quantity <= 0:
             raise ValueError("quantity must be > 0")
@@ -1569,16 +1599,7 @@ class PublicClient:
         # serves the DAILY_LOSS_LIMIT and MAX_DRAWDOWN kill switches plus
         # stop-loss and take-profit exits; an exit must always be attempted.
         self.log_preflight_sell(symbol, quantity)
-        resp = requests.post(
-            ORDER_URL_TMPL.format(accountId=account_id),
-            headers={**self.auth.auth_headers(), "Content-Type": "application/json"},
-            json=payload,
-            timeout=30,
-        )
-        if not resp.ok:
-            print_status("ORDER_RESPONSE_ERROR", f"SELL {symbol} status={resp.status_code} body={resp.text[:500]}")
-        resp.raise_for_status()
-        return {"orderId": order_id, "response": resp.json()}
+        return self._submit_order(account_id, payload, "SELL", symbol)
 
 
 # -----------------------------
