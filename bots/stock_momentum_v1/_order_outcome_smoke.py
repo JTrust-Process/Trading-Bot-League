@@ -93,6 +93,7 @@ def main() -> int:
     booked: list = []
     closed: list = []
     opened: list = []
+    _real = {n: getattr(bot, n) for n in ("close_position", "upsert_open_position")}
     bot.log_trade = lambda **kw: booked.append(kw)
     bot.close_position = lambda *a, **kw: closed.append(a)
     bot.upsert_open_position = lambda *a, **kw: opened.append(a)
@@ -342,6 +343,7 @@ def main() -> int:
     # sells more than it bought and still holds (so never the owner's shares).
     import random as _random
     worst = []
+    sells, closes = [0], [0]
     for seed in range(400):
         R = _random.Random(seed)
         sb = _SB([])
@@ -358,7 +360,7 @@ def main() -> int:
             if op == "buy" and bot_true == 0:
                 q = round(R.uniform(0.01, 1.0), 5)
                 bot_true += q          # the fill happens at Public either way
-                bot.upsert_open_position("SCHD", 28.0, "2026-12-01", q, q * 28.0, "t")
+                _real["upsert_open_position"]("SCHD", 28.0, "2026-12-01", q, q * 28.0, "t")
             elif op == "owner":
                 owner += round(R.uniform(0.01, 1.0), 5)
             elif op == "sell":
@@ -367,6 +369,7 @@ def main() -> int:
                 if status != "ok" or acct <= 0:
                     continue
                 qty = min(acct, owned)
+                sells[0] += 1
                 frac = R.choice([1.0, 1.0, 0.5, 0.0])
                 sold = round(qty * frac, 8)
                 bot_sold_owner += max(0.0, sold - bot_true)
@@ -374,7 +377,8 @@ def main() -> int:
                 bot_true -= take_bot
                 owner -= (sold - take_bot)
                 if frac == 1.0:
-                    bot.close_position("SCHD", 27.0, -0.03, -0.1, "dynamic_sl")
+                    _real["close_position"]("SCHD", 27.0, -0.03, -0.1, "dynamic_sl")
+                    closes[0] += 1
                 elif sold > 0:
                     bot.reduce_recorded_quantity("SCHD", ss, sold)
             elif op == "restart":
@@ -395,6 +399,8 @@ def main() -> int:
             worst.append((seed, round(bot_sold_owner, 8)))
     check("random sequences (400 x 40 steps): the bot never sells the owner's shares",
           not worst, str(worst[:5]))
+    check("random sequences really exercise sells and closes (not vacuous)",
+          sells[0] > 1000 and closes[0] > 300, f"sells={sells[0]} closes={closes[0]}")
     _LB.clear()
     bot.supabase = saved_sb
     # Round 3b (N3): dollar baselines follow the managed quantity.
