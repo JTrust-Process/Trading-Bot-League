@@ -755,6 +755,7 @@ def run_cycle() -> str:
         # position via league._get_open_position. We don't import the helper
         # directly — we use close_position which handles "no open row" as
         # a no-op safely.
+        errors_before_close = error_count
         for sym in to_close:
             price = _fetch_close(sym)
             if price is None:
@@ -815,6 +816,21 @@ def run_cycle() -> str:
 
         # Step 2: open each new-target symbol with an equal share of capital.
         #
+        # ADDED 2026-12-23 (review F3). If any exit failed (risk refusal,
+        # order failure, rejection, partial or pending fill, missing ledger
+        # row), do NOT open the new basket: the bot would otherwise hold the
+        # old and the new basket at once, e.g. buy SGOV while the risk-on
+        # basket it meant to sell is still held. The next cycle retries.
+        if mode == "live" and error_count > errors_before_close:
+            print("[etf] exits incomplete; not opening the new basket this cycle")
+            league.log_event(
+                "REBALANCE_HALTED",
+                message=(f"{error_count - errors_before_close} exit(s) did not "
+                         f"complete; new basket {to_open} not opened"),
+                metadata={"to_open": to_open}, run_id=run_id,
+            )
+            to_open = []
+        #
         # CAPPED 2026-08-08. Equal-weighting alone made the defensive
         # rotation impossible to execute. RISK_OFF is a SINGLE symbol
         # (SGOV), so per_symbol = paper_capital / 1 = the entire $1000 —
@@ -871,6 +887,10 @@ def run_cycle() -> str:
         # Persist the new target set.
         s["last_target_set"]   = target_set
         s["last_rebalance_at"] = _utcnow_iso()
+        # ADDED 2026-12-23 (review F3). A cycle with refused or failed orders
+        # is not a success: nothing traded -> failed, some traded -> warning.
+        if error_count and final_status == "success":
+            final_status = "failed" if trade_count == 0 else "warning"
         return final_status
 
     except Exception as e:  # noqa: BLE001 - guard the cycle
