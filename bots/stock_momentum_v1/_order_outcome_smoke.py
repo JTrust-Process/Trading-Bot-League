@@ -542,6 +542,51 @@ def main() -> int:
           got is None and ss4.get("pending_order", {}).get("order_id") == "u1"
           and ss4["pending_order"].get("lookup_failures") == 1, str(ss4))
 
+    # Round 3d (reviewer P3): an order recovered after its booking was lost
+    # from state is not booked a second time.
+    real_tr = bot.league_status.trade_recorded
+    for rec, label in ((True, "already in the trade log"), (False, "not in the trade log")):
+        booked.clear(); closed.clear()
+        bot.league_status.trade_recorded = lambda oid, _r=rec: _r
+        stale = {"symbols": {"MSFT": {"pending_order": {
+            "order_id": "k9", "side": "SELL", "qty": 0.01, "strategy": "presubmit",
+            "filled_booked": 0.0, "entry_price": 500.0, "lookup_failures": 0,
+            "submitted_at": "2026-12-23T00:00:00"}}}}
+        left = bot.reconcile_pending_orders(
+            FakeClient({"k9": {"status": "FILLED", "filledQuantity": "0.01", "averagePrice": "480"}}),
+            stale, log)
+        want = 0 if rec else 1
+        check(f"P3 recovered SELL {label}: booked {want}x, row closed, record cleared",
+              left == 0 and len(booked) == want and len(closed) == 1
+              and "pending_order" not in stale["symbols"]["MSFT"], f"{booked} {closed}")
+        if not rec:
+            check("P3 first booking carries Public's order id", booked[0].get("order_id") == "k9", str(booked))
+    booked.clear(); closed.clear()
+    bot.league_status.trade_recorded = lambda oid: None
+    stale = {"symbols": {"MSFT": {"pending_order": {
+        "order_id": "k9", "side": "SELL", "qty": 0.01, "strategy": "presubmit",
+        "filled_booked": 0.0, "entry_price": 500.0, "lookup_failures": 0,
+        "submitted_at": "2026-12-23T00:00:00"}}}}
+    left = bot.reconcile_pending_orders(
+        FakeClient({"k9": {"status": "FILLED", "filledQuantity": "0.01", "averagePrice": "480"}}), stale, log)
+    check("P3 trade log unreadable: nothing booked or closed, kept pending, counts toward escalation",
+          left == 1 and not booked and not closed
+          and stale["symbols"]["MSFT"]["pending_order"]["lookup_failures"] == 1, str(stale))
+    bot.league_status.trade_recorded = real_tr
+
+    # Round 3d: a row written by a dry run is never the bot's in live mode.
+    real_read = bot.read_open_position_row
+    bot.read_open_position_row = lambda s: (True, {"quantity": 0.2, "strategy": "dry_run:momentum"})
+    os.environ["DRY_RUN"] = "0"
+    check("dry-run ledger row is not owned in live mode",
+          bot.bot_owned_quantity("SCHD", {}) == ("none", 0.0))
+    bot.read_open_position_row = lambda s: (True, {"quantity": 0.2, "strategy": "momentum"})
+    check("live row is owned", bot.bot_owned_quantity("SCHD", {}) == ("ok", 0.2))
+    bot.read_open_position_row = real_read
+    src = open(bot.__file__).read()
+    check("live BUY books Public's filled quantity even without a price (no dollars/price estimate)",
+          'if fill["qty"]:\n' in src and 'dry_run:{signal_type}' in src)
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 

@@ -475,8 +475,13 @@ def log_trade(
     pnl_usd: Optional[float],
     amount_usd: Optional[float] = None,
     strategy: str = "default",
+    order_id: Optional[str] = None,
 ) -> None:
-    """Write a trade event to Supabase. Never crashes the bot."""
+    """Write a trade event to Supabase. Never crashes the bot.
+
+    order_id (round 3d, reviewer P3) is Public's order id, passed on the
+    FIRST booking of an order only. It goes to the League's bot_trades row,
+    which is how a recovered order is recognised as already booked."""
     global supabase
     if supabase is None:
         print_status("SUPABASE_SKIP", "client not initialized")
@@ -515,6 +520,7 @@ def log_trade(
             pnl_pct=(None if is_buy else pnl_pct),
             strategy=strategy,
             is_paper=False,  # this code path only runs in live mode (asserted in main())
+            order_id=order_id or None,
             metadata=({"pre_trade": pre_trade} if pre_trade else None),
         )
     except Exception:
@@ -627,6 +633,10 @@ def bot_owned_quantity(symbol: str, sstate: Dict[str, Any]) -> Tuple[str, float]
         return "unreadable", 0.0
     q = _pos_finite(row.get("quantity")) if row else 0.0
     if q <= 0:
+        return "none", 0.0
+    if str(row.get("strategy") or "").startswith("dry_run:") and not get_env_bool("DRY_RUN", False):
+        # Round 3d: a dry-run row records no real purchase.
+        print_status("DRY_RUN_ROW_IGNORED", f"{symbol}: open row was written by a dry run")
         return "none", 0.0
     return "ok", q
 
@@ -1816,11 +1826,11 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
             pnl_usd = ((price - entry_price) * filled) if entry_price else None
             log_trade(symbol=sym, side="SELL", entry_price=entry_price, exit_price=price,
                       pnl_pct=pnl_pct, pnl_usd=pnl_usd, amount_usd=filled * price,
-                      strategy=f"{strategy}_partial")
+                      strategy=f"{strategy}_partial", order_id=order_id)
         else:
             log_trade(symbol=sym, side="BUY", entry_price=price, exit_price=None,
                       pnl_pct=None, pnl_usd=None, amount_usd=filled * price,
-                      strategy=f"{strategy}_partial")
+                      strategy=f"{strategy}_partial", order_id=order_id)
     event = {"partial": "ORDER_PARTIAL", "failed": "ORDER_NOT_FILLED"}.get(
         o["outcome"], "ORDER_PENDING")
     if not o["terminal"]:
@@ -1915,23 +1925,50 @@ def reconcile_pending_orders(client: "PublicClient", state: Dict[str, Any],
         entry = p.get("entry_price")
         entry = float(entry) if entry else None
         new = filled - booked
+        # Round 3d (reviewer P3): an order recorded before the POST (or a
+        # working order) can outlive its booking when the end-of-run state
+        # write failed or the run died after booking. If Public's order id
+        # is already in bot_trades, the trade log and its P&L are not
+        # written again; the ledger steps below are idempotent (closing a
+        # closed row does nothing, a BUY rewrites the same quantity), except
+        # lowering a row after a partial sale, which is left to a person.
+        already = False
+        if new > 1e-12 and booked <= 0:
+            rec = league_status.trade_recorded(order_id)
+            if rec is None:
+                p["lookup_failures"] = int(p.get("lookup_failures") or 0) + 1
+                append_log(log_file, "ORDER_BOOKING_UNKNOWN", symbol=sym, order_id=order_id,
+                           details=f"{side} filled={filled}: trade log unreadable; kept pending")
+                still += 1
+                continue
+            already = bool(rec)
+            if already:
+                append_log(log_file, "ORDER_ALREADY_BOOKED", symbol=sym, order_id=order_id,
+                           details=f"{side} filled={filled}: found in the trade log; not booked again")
+                print_status("ORDER_ALREADY_BOOKED", f"{sym} {side} {order_id}")
         if new > 1e-12 and not price:
             append_log(log_file, "ORDER_UNPRICED", symbol=sym, order_id=order_id,
                        details=f"{side} filled={filled} with no price; kept pending")
             still += 1
             continue
         if new > 1e-12:
+            first_id = order_id if booked <= 0 else None
             if side == "SELL":
-                log_trade(symbol=sym, side="SELL", entry_price=entry, exit_price=price,
-                          pnl_pct=((price - entry) / entry) if entry else None,
-                          pnl_usd=((price - entry) * new) if entry else None,
-                          amount_usd=new * price, strategy=strategy)
+                if not already:
+                    log_trade(symbol=sym, side="SELL", entry_price=entry, exit_price=price,
+                              pnl_pct=((price - entry) / entry) if entry else None,
+                              pnl_usd=((price - entry) * new) if entry else None,
+                              amount_usd=new * price, strategy=strategy, order_id=first_id)
                 if o["outcome"] != "filled":
-                    reduce_recorded_quantity(sym, ss, new)
-            else:
+                    if already:
+                        _block_symbol(sym, f"partly filled SELL {order_id} was booked by an "
+                                           f"earlier run that did not save; check the row")
+                    else:
+                        reduce_recorded_quantity(sym, ss, new)
+            elif not already:
                 log_trade(symbol=sym, side="BUY", entry_price=price, exit_price=None,
                           pnl_pct=None, pnl_usd=None, amount_usd=new * price,
-                          strategy=strategy)
+                          strategy=strategy, order_id=first_id)
             p["filled_booked"] = filled
         if not o["terminal"]:
             p["lookup_failures"] = 0 if o.get("found") else int(p.get("lookup_failures") or 0) + 1
@@ -2480,7 +2517,7 @@ def run_live_cycle(
                 symbol=sym, side="SELL",
                 entry_price=snap["avg_cost"], exit_price=snap["last"],
                 pnl_pct=snap["pnl_pct"], pnl_usd=snap["pnl_usd"],
-                amount_usd=snap["value"], strategy="lockdown",
+                amount_usd=snap["value"], strategy="lockdown", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2734,7 +2771,7 @@ def run_live_cycle(
                 entry_price=true_entry if true_entry > 0 else None,
                 exit_price=actual_exit,
                 pnl_pct=true_pnl_pct, pnl_usd=true_pnl_usd,
-                amount_usd=true_amount, strategy="momentum_exit",
+                amount_usd=true_amount, strategy="momentum_exit", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2791,7 +2828,7 @@ def run_live_cycle(
                 symbol=sym, side="SELL",
                 entry_price=entry_price, exit_price=current_price,
                 pnl_pct=pnl_pct, pnl_usd=pnl_usd,
-                amount_usd=pos_value, strategy="daily_loss_limit",
+                amount_usd=pos_value, strategy="daily_loss_limit", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -2850,7 +2887,7 @@ def run_live_cycle(
                 symbol=sym, side="SELL",
                 entry_price=entry_price, exit_price=current_price,
                 pnl_pct=pnl_pct, pnl_usd=pnl_usd,
-                amount_usd=pos_value, strategy="max_drawdown",
+                amount_usd=pos_value, strategy="max_drawdown", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -3041,7 +3078,7 @@ def run_live_cycle(
                 entry_price=true_entry if true_entry > 0 else None,
                 exit_price=actual_exit,
                 pnl_pct=true_pnl_pct, pnl_usd=true_pnl_usd,
-                amount_usd=true_amount, strategy="dynamic_tp",
+                amount_usd=true_amount, strategy="dynamic_tp", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -3108,7 +3145,7 @@ def run_live_cycle(
                 entry_price=true_entry if true_entry > 0 else None,
                 exit_price=actual_exit,
                 pnl_pct=true_pnl_pct, pnl_usd=true_pnl_usd,
-                amount_usd=true_amount, strategy="dynamic_sl",
+                amount_usd=true_amount, strategy="dynamic_sl", order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_SELL_SUBMITTED",
@@ -3392,9 +3429,13 @@ def run_live_cycle(
                 )
                 continue
             monitor.trade_count += 1
-            if fill["qty"] and fill["price"]:
+            if fill["qty"]:
+                # Round 3d: the ledger quantity is what Public filled, never
+                # an estimate from dollars / price (a fill reported without
+                # an average price used to keep the estimate).
                 qty = float(fill["qty"])
-                alloc_value = qty * float(fill["price"])
+                if fill["price"]:
+                    alloc_value = qty * float(fill["price"])
 
             # Store entry price and date in state for accurate PnL tracking and hold period
             sstate["entry_price"] = price
@@ -3411,6 +3452,7 @@ def run_live_cycle(
                 entry_price=actual_entry, exit_price=None,
                 pnl_pct=None, pnl_usd=None,
                 amount_usd=alloc_value, strategy=signal_type,
+                order_id=str(result.get("orderId") or "") or None,
             )
             append_log(
                 log_file, "LIVE_BUY_SUBMITTED",
@@ -3424,7 +3466,11 @@ def run_live_cycle(
             sstate["entry_price"] = actual_entry
             print_status("BUY_SUBMITTED", f"{sym} alloc=${alloc_value:.2f} confidence={confidence:.4f} signal={signal_type} fill={actual_entry:.2f}")
             notify_buy(sym, actual_entry, alloc_value, signal_type, confidence)
-            upsert_open_position(sym, actual_entry, today_key_et(), qty, alloc_value, signal_type, estimated=entry_is_estimated)
+            # A dry run writes its row as "dry_run:<signal>": no real order bought
+            # it, so a later live run never counts it as the bot's shares.
+            upsert_open_position(sym, actual_entry, today_key_et(), qty, alloc_value,
+                                 signal_type if not client.dry_run else f"dry_run:{signal_type}",
+                                 estimated=entry_is_estimated)
 
     save_state(state)
 
