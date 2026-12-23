@@ -218,6 +218,11 @@ def main() -> int:
     check("state cannot be saved: nothing sent, no pending", b.sells == [] and not tr.has_pending_sell("BTC"))
 
     T.save_state = lambda st: SAVED.append(__import__("copy").deepcopy(st))
+    eng = open(os.path.join(_HERE, "crypto_bot", "core", "engine.py")).read()
+    loop = eng[eng.index("for symbol in symbols:", eng.index("def run(")):]
+    i_pb = loop.find("if trader.has_pending_buy(symbol):\n                trader.resolve_pending_buy(symbol, price)\n                continue")
+    check("N6 engine looks up a pending BUY first (before exits and any new BUY)",
+          0 < i_pb < loop.find("trader.check_exit(") and i_pb < loop.find("trader.buy("))
     round3d(T)
     random_sequences(T)
 

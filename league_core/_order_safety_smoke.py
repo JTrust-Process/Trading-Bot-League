@@ -362,6 +362,33 @@ def test_etf_cycle() -> None:
         S.league = orig
 
 
+def test_before_send() -> None:
+    """Round 3d: equities sends nothing unless before_send(order_id) is True."""
+    from league_core.public_api import equities as EQ
+    saved = {n: getattr(EQ, n) for n in ("_is_dry_run", "_run_pre_trade_checks", "_post_order")}
+    real_acct = EQ.auth.get_account_id
+    posts: list = []
+    try:
+        EQ._is_dry_run = lambda explicit: False
+        EQ._run_pre_trade_checks = lambda *a, **k: (True, "ok", {})
+        EQ._post_order = lambda payload: posts.append(payload) or {"ok": True, "order_id": payload["orderId"]}
+        EQ.auth.get_account_id = lambda: "SYNTH"
+        seen: list = []
+        for answer in (False, None, "yes"):
+            r1 = EQ.place_market_buy("SGOV", 10.0, before_send=lambda oid, a=answer: seen.append(oid) or a)
+            r2 = EQ.place_market_sell("SGOV", 0.1, before_send=lambda oid, a=answer: seen.append(oid) or a)
+            check(f"before_send -> {answer!r}: nothing sent, pending_record_not_saved",
+                  not posts and r1.get("error") == r2.get("error") == "pending_record_not_saved",
+                  f"{posts} {r1} {r2}")
+        r = EQ.place_market_buy("SGOV", 10.0, before_send=lambda oid: seen.append(oid) or True)
+        check("before_send -> True: sent once with the same order id it was given",
+              len(posts) == 1 and posts[0]["orderId"] == seen[-1] and r["ok"], f"{posts} {seen}")
+    finally:
+        for n, f in saved.items():
+            setattr(EQ, n, f)
+        EQ.auth.get_account_id = real_acct
+
+
 def main() -> int:
     print("=" * 64)
     print("order outcome / exit guard / trade count — smoke tests")
@@ -370,7 +397,7 @@ def main() -> int:
         if k.startswith(("LEAGUE_", "PUBLIC_SECRET", "PUBLIC_ACCOUNT")):
             os.environ.pop(k, None)
     for fn in (test_classify, test_etf_outcomes, test_etf_exit_guard, test_etf_ledger_read, test_trade_count,
-               test_etf_cycle):
+               test_etf_cycle, test_before_send):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
