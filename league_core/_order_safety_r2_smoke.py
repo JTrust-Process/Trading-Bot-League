@@ -350,9 +350,26 @@ def test_r5_stuck_by_age() -> None:
           st == "failed" and "ORDER_STUCK" in L.events and sells(B) == 4, f"{st} {B.posts}")
 
 
+# ── R6 ──────────────────────────────────────────────────────────────────────
+
+def test_r6_dry_run_lot() -> None:
+    L, B = Ledger(), Broker()
+    lots(L, B, metadata={"dry_run": True})
+    M, _ = world(L, B)
+    st = M.run_cycle()
+    check("R6 dry-run rows, real live exit: no SELL, DRY_RUN_LOT_REFUSED, failed",
+          not B.posts and st == "failed" and "DRY_RUN_LOT_REFUSED" in L.events, f"{st} {B.posts} {L.events}")
+    L, B = Ledger(), Broker()
+    lots(L, B, metadata={"dry_run": True})
+    M, _ = world(L, B, dry_run=True)
+    st = M.run_cycle()
+    check("R6 dry-run rows, dry-run cycle: unchanged (simulated exit allowed)",
+          "DRY_RUN_LOT_REFUSED" not in L.events, f"{st} {L.events}")
+
+
 TESTS = [test_r1_position_writes_fail, test_r1_all_writes_fail, test_r1_post_timeout,
          test_r1_holding_guard, test_r4_row_read_fails, test_r4_exit_row_unreadable,
-         test_r5_stuck_lookup, test_r5_stuck_by_age]
+         test_r5_stuck_lookup, test_r5_stuck_by_age, test_r6_dry_run_lot]
 
 
 def main() -> int:

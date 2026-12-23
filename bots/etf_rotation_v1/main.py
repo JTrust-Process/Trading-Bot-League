@@ -385,6 +385,16 @@ def _live_exit_quantity(run_id: Optional[str], symbol: str, pos: dict,
                f"open row is_paper={pos.get('is_paper')!r}; a live order may only "
                f"exit a live lot. Reconcile the ledger.")
         return None
+    meta = pos.get("metadata") or {}
+    if isinstance(meta, dict) and meta.get("dry_run") and \
+            not equities._is_dry_run(None):  # noqa: SLF001
+        # Re-check R6 (2026-12-23): rows opened by a PUBLIC_DRY_RUN cycle are
+        # stored is_paper=false with metadata.dry_run=true. No real order
+        # bought them, so a real SELL against them would sell other shares.
+        refuse("DRY_RUN_LOT_REFUSED",
+               "open row was opened by a dry run (metadata.dry_run); a real "
+               "order may only exit a lot a real order bought. Reconcile the ledger.")
+        return None
     amount = pos.get("amount_usd")
     try:
         amount_f = float(amount) if amount is not None else None
