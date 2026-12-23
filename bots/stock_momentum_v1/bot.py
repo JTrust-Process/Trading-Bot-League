@@ -1578,6 +1578,16 @@ def _order_not_filled(o: Dict[str, Any], order_id: str, sym: str, side: str,
         # A loss exit that partly filled before it ended: the shares sold at
         # a loss, so the cooldown applies as it would for a full fill (R2).
         trigger_cooldown(sstate, int(cooldown_days))
+    elif side == "BUY" and booked > 0 and price:
+        # Re-check R3: a BUY that partly filled and then ended (cancelled,
+        # expired) left shares held with a trade booked but no position row,
+        # entry price or entry date, so no stop-loss or hold rule knew them.
+        # Track the filled part as the open position.
+        sstate["entry_price"] = price
+        sstate["entry_amount"] = booked * price
+        sstate["entry_date"] = today_key_et()
+        upsert_open_position(sym, price, today_key_et(), booked, booked * price,
+                             strategy, estimated=False)
     details = (f"{side} order={order_id} status={o['status']} filled={filled} "
                f"booked={booked} reason={o.get('reject_reason')}")
     append_log(log_file, event, symbol=sym, side=side, order_id=order_id,

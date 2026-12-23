@@ -176,6 +176,21 @@ def main() -> int:
                      entry_price=500.0, cooldown_days=3)
     check("R2 loss exit partly filled then cancelled: cooldown set", bool(ss.get("cooldown_until")), str(ss))
 
+    # ── Independent re-check R3: a BUY partly filled, then cancelled, is tracked.
+    booked.clear(); opened.clear()
+    ss = {}
+    c = FakeClient({"pb": {"status": "CANCELLED", "filledQuantity": "0.0125", "averagePrice": "600"}})
+    got = bot.confirm_buy(c, {"orderId": "pb"}, "SPY", 15.0, "dip", log, ss)
+    check("R3 BUY partly filled then cancelled: filled part booked once",
+          got is None and len(booked) == 1 and booked[0]["side"] == "BUY", str(booked))
+    check("R3 BUY partly filled then cancelled: position row, entry price and date recorded",
+          opened and abs(opened[-1][3] - 0.0125) < 1e-12 and ss.get("entry_price") == 600.0
+          and bool(ss.get("entry_date")) and "pending_order" not in ss, f"{opened} {ss}")
+    booked.clear(); opened.clear(); ss = {}
+    c = FakeClient({"rb": {"status": "REJECTED"}})
+    bot.confirm_buy(c, {"orderId": "rb"}, "SPY", 15.0, "dip", log, ss)
+    check("R3 BUY rejected with nothing filled: nothing booked or opened", not booked and not opened and not ss)
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 
