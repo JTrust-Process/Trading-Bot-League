@@ -367,9 +367,101 @@ def test_r6_dry_run_lot() -> None:
           "DRY_RUN_LOT_REFUSED" not in L.events, f"{st} {L.events}")
 
 
+# ── Plumbing behind R1 / R4 (status.py, equities.py) ───────────────────────
+
+class _Resp:
+    def __init__(self, code, body=None):
+        self.status_code, self._b, self.text = code, body, str(body)
+
+    def json(self):
+        if self._b is None:
+            raise ValueError("no json")
+        return self._b
+
+
+def test_plumbing() -> None:
+    import requests as _rq
+    from league_core import status as ST
+    from league_core.public_api import equities as EQ, auth as AU
+    env = dict(LEAGUE_SUPABASE_URL="http://x.invalid", LEAGUE_SUPABASE_KEY="k", LEAGUE_BOT_ID="etf_rotation_v1")
+    os.environ.update(env)
+    o_post, o_get, o_patch = ST.requests.post, ST.requests.get, ST.requests.patch
+    calls: list = []
+    try:
+        ST.requests.post = lambda *a, **k: _Resp(503)
+        check("log_trade reports a failed insert", ST.log_trade("SGOV", "BUY", "etf", quantity=1.0) is False)
+        ST.requests.post = lambda *a, **k: _Resp(201)
+        check("log_trade reports a written insert", ST.log_trade("SGOV", "BUY", "etf", quantity=1.0) is True)
+
+        def boom(*a, **k):
+            raise _rq.ConnectionError("read outage")
+        ST.requests.get = boom
+        ST.requests.post = lambda *a, **k: calls.append("POST") or _Resp(201)
+        ok = ST.upsert_position("SGOV", "etf", status="open", quantity=1.0)
+        check("upsert_position: failed row read -> False and no second open row inserted",
+              ok is False and "POST" not in calls, f"{ok} {calls}")
+        check("close_position: failed row read -> False", ST.close_position("SGOV") is False)
+        check("read_open_position: failed read is (False, None), not 'no row'",
+              ST.read_open_position("SGOV") == (False, None))
+        ST.requests.get = lambda *a, **k: _Resp(200, [])
+        check("read_open_position: no row is (True, None)", ST.read_open_position("SGOV") == (True, None))
+        check("get_open_positions: read failure is None, not []",
+              (setattr(ST.requests, "get", boom) or ST.get_open_positions("etf")) is None)
+    finally:
+        ST.requests.post, ST.requests.get, ST.requests.patch = o_post, o_get, o_patch
+        for k in env:
+            os.environ.pop(k, None)
+
+    o_post, o_acct, o_hdr = EQ.requests.post, AU.get_account_id, AU.auth_headers
+    try:
+        AU.get_account_id = lambda **k: "SYNTH"
+        AU.auth_headers = lambda **k: {"Authorization": "Bearer t"}
+        payload = {"orderId": "o-1"}
+
+        def timeout(*a, **k):
+            raise _rq.ReadTimeout("synthetic")
+        for name, fn, want in [("timeout", timeout, True),
+                               ("HTTP 503", lambda *a, **k: _Resp(503), True),
+                               ("HTTP 400 (refused)", lambda *a, **k: _Resp(400), False),
+                               ("200 non-JSON", lambda *a, **k: _Resp(200), True)]:
+            EQ.requests.post = fn
+            r = EQ._post_order(dict(payload))
+            check(f"POST {name}: submission_unknown={want}", r["ok"] is False and r.get("submission_unknown") is want
+                  and r["order_id"] == "o-1", str(r))
+    finally:
+        EQ.requests.post, AU.get_account_id, AU.auth_headers = o_post, o_acct, o_hdr
+
+
+def test_r1_dry_run_row_not_ledger() -> None:
+    L, B = Ledger(), Broker(hold={"SGOV": 1.1})
+    L.positions["SGOV"] = {"quantity": 1.1, "entry_price": 100.0, "amount_usd": 110.0, "is_paper": False,
+                           "metadata": {"dry_run": True}}
+    M, _ = world(L, B)
+    ok = M._buy_holdings_guard(None, "SGOV")
+    check("R1 guard: a dry-run row does not account for real shares held", ok is False
+          and "HOLDING_UNTRACKED" in L.events, str(L.events))
+    L.positions["SGOV"]["metadata"] = {}
+    check("R1 guard: a live row matching the holding allows the BUY", M._buy_holdings_guard(None, "SGOV") is True)
+
+
+def test_r1_reconcile_write_fails() -> None:
+    L, B = Ledger(), Broker(after="NEW")
+    lots(L, B)
+    M, _ = world(L, B)
+    M.run_cycle()
+    B.fill_all()
+    L.pos_write_ok = False
+    n = len(L.events)
+    st = M.run_cycle()
+    check("R1 reconciliation cannot record fills: cycle failed and stops before trading",
+          st == "failed" and "REGIME_CHECK" not in L.events[n:] and sells(B) == 4 and buys(B) == 0,
+          f"{st} {L.events[n:]}")
+
+
 TESTS = [test_r1_position_writes_fail, test_r1_all_writes_fail, test_r1_post_timeout,
          test_r1_holding_guard, test_r4_row_read_fails, test_r4_exit_row_unreadable,
-         test_r5_stuck_lookup, test_r5_stuck_by_age, test_r6_dry_run_lot]
+         test_r5_stuck_lookup, test_r5_stuck_by_age, test_r6_dry_run_lot, test_plumbing,
+         test_r1_dry_run_row_not_ledger, test_r1_reconcile_write_fails]
 
 
 def main() -> int:

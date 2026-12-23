@@ -272,6 +272,16 @@ def main() -> int:
     bot.reconcile_pending_orders(c, {"symbols": {"AAPL": ss2}}, log)
     check("R5 order working for more than 72 hours: critical", ("order_stuck", "critical") in errs, str(errs))
 
+    # R2: every loss exit passes the cooldown to confirm_sell (source check:
+    # the exits run inside run_live_cycle, which needs a full market fixture).
+    import inspect
+    import re as _re
+    src = inspect.getsource(bot.run_live_cycle)
+    for strat in ("daily_loss_limit", "max_drawdown", "dynamic_sl"):
+        m = _re.search(r'confirm_sell\(client, result, sym, qty, "%s"[^)]*\)' % strat, src)
+        check(f"R2 {strat} exit passes cooldown_days to confirm_sell",
+              bool(m) and "cooldown_days=loss_cooldown_days" in m.group(0), m.group(0) if m else "not found")
+
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 0 if _FAIL == 0 else 1
 
