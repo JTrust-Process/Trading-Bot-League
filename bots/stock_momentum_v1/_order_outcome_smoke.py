@@ -440,6 +440,9 @@ def main() -> int:
         ok_n = False
     bot.notify_sell = bot_notify
     check("P2 a failing notification does not raise", ok_n)
+    check("P1 run_live_cycle sets the save-before-send hooks before any order",
+          0 < src_all.find("presubmit_hooks(client, state)") < src_all.find("reconcile_pending_orders(")
+          and src_all.find("presubmit_hooks(client, state)") < src_all.find("place_market_sell_quantity("))
     check("unsellable dust with no record is logged, not alerted",
           'append_log(log_file, "DUST_HOLDING"' in src_all)
 
